@@ -242,7 +242,10 @@ mod platform {
                 return None;
             }
             // SAFETY: Slot 2 of any valid COM vtable is `IUnknown::Release`.
-            Some(std::mem::transmute(*vtbl.add(2)))
+            Some(std::mem::transmute::<
+                usize,
+                unsafe extern "system" fn(*mut c_void) -> u32,
+            >(*vtbl.add(2)))
         }
 
         /// # Safety
@@ -720,21 +723,19 @@ mod platform {
                     let on_default = ep.id.eq_ignore_ascii_case(&default_render_id);
                     let (target_vol, target_mute) =
                         compute_effective_gain(desired, assigned_ch, on_default);
-                    if (current_vol - target_vol).abs() > 0.005 {
-                        if simple_vol
+                    if (current_vol - target_vol).abs() > 0.005
+                        && simple_vol
                             .SetMasterVolume(target_vol, std::ptr::null())
                             .is_ok()
-                        {
-                            current_vol = target_vol;
-                        }
+                    {
+                        current_vol = target_vol;
                     }
-                    if current_muted != target_mute {
-                        if simple_vol
+                    if current_muted != target_mute
+                        && simple_vol
                             .SetMute(BOOL::from(target_mute), std::ptr::null())
                             .is_ok()
-                        {
-                            current_muted = target_mute;
-                        }
+                    {
+                        current_muted = target_mute;
                     }
                 }
 
@@ -871,28 +872,6 @@ mod platform {
         snap
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn windows_policy_interfaces_activate() {
-            unsafe {
-                let _ = RoInitialize(RO_INIT_MULTITHREADED);
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                assert!(
-                    PolicyConfigClient::new().is_some(),
-                    "PolicyConfigClient should activate"
-                );
-                assert!(
-                    AudioPolicyRouter::new().is_some(),
-                    "AudioPolicyRouter should activate"
-                );
-                CoUninitialize();
-            }
-        }
-    }
-
     unsafe fn read_pwstr(ptr: Option<PWSTR>) -> String {
         let Some(p) = ptr else {
             return String::new();
@@ -920,6 +899,28 @@ mod platform {
         let full = String::from_utf16_lossy(&buf[..len as usize]);
         let file_name = full.rsplit(['\\', '/']).next()?.to_lowercase();
         Some(file_name)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn windows_policy_interfaces_activate() {
+            unsafe {
+                let _ = RoInitialize(RO_INIT_MULTITHREADED);
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                assert!(
+                    PolicyConfigClient::new().is_some(),
+                    "PolicyConfigClient should activate"
+                );
+                assert!(
+                    AudioPolicyRouter::new().is_some(),
+                    "AudioPolicyRouter should activate"
+                );
+                CoUninitialize();
+            }
+        }
     }
 }
 
