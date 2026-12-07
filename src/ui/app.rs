@@ -53,6 +53,25 @@ fn hyprctl_dispatch(args: &[&str]) {
         .spawn();
 }
 
+#[cfg(target_os = "linux")]
+fn hyprctl_float_and_resize(width: u32, height: u32, center: bool) {
+    let pid = std::process::id();
+    let batch = if center {
+        format!(
+            "dispatch setfloating pid:{pid}; dispatch resizewindowpixel exact {width} {height},pid:{pid}; dispatch centerwindow"
+        )
+    } else {
+        format!(
+            "dispatch setfloating pid:{pid}; dispatch resizewindowpixel exact {width} {height},pid:{pid}"
+        )
+    };
+    let _ = std::process::Command::new("hyprctl")
+        .args(["--batch", &batch])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 fn hide_window_cleanly(ctx: &egui::Context) -> bool {
     #[cfg(target_os = "linux")]
     if is_hyprland_session() {
@@ -123,6 +142,8 @@ pub struct GallaSeriesApp {
     hotkey_draft: HotkeyConfig,
     hotkey_status: Option<(bool, String)>,
     is_maximized: bool,
+    #[cfg(target_os = "linux")]
+    hypr_init_frames: u8,
 }
 
 #[cfg(target_os = "windows")]
@@ -294,6 +315,8 @@ impl GallaSeriesApp {
             hotkey_draft,
             hotkey_status: None,
             is_maximized: false,
+            #[cfg(target_os = "linux")]
+            hypr_init_frames: 0,
         };
         app.request_device_refresh(Some(cc.egui_ctx.clone()));
         app
@@ -363,13 +386,33 @@ impl GallaSeriesApp {
 
     fn apply_window_mode(&mut self, ctx: &egui::Context, compact: bool) {
         self.cfg.compact_mode = compact;
-        let target_size = if compact {
-            Vec2::new(790.0, 475.0)
-        } else {
-            Vec2::new(1060.0, 725.0)
-        };
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
+        let (w, h) = if compact { (800_u32, 480_u32) } else { (1060_u32, 725_u32) };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w as f32, h as f32)));
+        #[cfg(target_os = "linux")]
+        if is_hyprland_session() && !self.is_maximized {
+            hyprctl_float_and_resize(w, h, false);
+        }
         self.mark_dirty();
+    }
+
+    fn toggle_maximize(&mut self, ctx: &egui::Context) {
+        self.is_maximized = !self.is_maximized;
+        #[cfg(target_os = "linux")]
+        if is_hyprland_session() {
+            if self.is_maximized {
+                hyprctl_dispatch(&["fullscreen", "1"]);
+            } else {
+                let (w, h) = if self.cfg.compact_mode {
+                    (800_u32, 480_u32)
+                } else {
+                    (1060_u32, 725_u32)
+                };
+                hyprctl_dispatch(&["fullscreen", "1"]);
+                hyprctl_float_and_resize(w, h, true);
+            }
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
     }
 
     fn mark_dirty(&mut self) {
@@ -607,6 +650,20 @@ impl eframe::App for GallaSeriesApp {
             }
         }
 
+        // En Hyprland: abrir inicialmente como ventana flotante centrada con su tamaño exacto
+        #[cfg(target_os = "linux")]
+        if is_hyprland_session() && self.hypr_init_frames < 4 {
+            self.hypr_init_frames += 1;
+            if self.hypr_init_frames == 3 {
+                let (w, h) = if self.cfg.compact_mode {
+                    (800_u32, 480_u32)
+                } else {
+                    (1060_u32, 725_u32)
+                };
+                hyprctl_float_and_resize(w, h, true);
+            }
+        }
+
         while let Ok(new_devs) = self.device_rx.try_recv() {
             self.devices = new_devs;
         }
@@ -718,15 +775,7 @@ impl eframe::App for GallaSeriesApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
                 if bar_interact.double_clicked() {
-                    self.is_maximized = !self.is_maximized;
-                    #[cfg(target_os = "linux")]
-                    if is_hyprland_session() {
-                        hyprctl_dispatch(&["fullscreen", "1"]);
-                    } else {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+                    self.toggle_maximize(ctx);
                 }
 
                 ui.horizontal(|ui| {
@@ -811,26 +860,14 @@ impl eframe::App for GallaSeriesApp {
                             },
                             theme,
                             if self.is_maximized {
-                                "Restaurar tamaño"
+                                "Restaurar ventana flotante"
                             } else {
                                 "Expandir ventana"
                             },
                         )
                         .clicked()
                         {
-                            self.is_maximized = !self.is_maximized;
-                            #[cfg(target_os = "linux")]
-                            if is_hyprland_session() {
-                                hyprctl_dispatch(&["fullscreen", "1"]);
-                            } else {
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
-                                    self.is_maximized,
-                                ));
-                            }
-                            #[cfg(not(target_os = "linux"))]
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
-                                self.is_maximized,
-                            ));
+                            self.toggle_maximize(ctx);
                         }
 
                         if window_control_button(
