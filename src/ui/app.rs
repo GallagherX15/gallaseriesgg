@@ -100,35 +100,38 @@ fn hyprctl_float_and_resize(width: u32, height: u32, center: bool) {
 }
 
 #[cfg(target_os = "linux")]
-fn hyprctl_toggle_maximize(expand: bool, width: u32, height: u32) {
+fn hyprctl_toggle_maximize(width: u32, height: u32) {
     let pid = std::process::id();
-    if expand {
-        let lua = "hl.dispatch(hl.dsp.window.fullscreen({mode = 'maximize'}))";
-        hyprctl_eval_or_legacy(lua, &["fullscreen", "1"]);
-    } else {
-        let lua = format!(
-            "hl.dispatch(hl.dsp.window.fullscreen({{mode = 'maximize'}})); \
+    let lua = format!(
+        "local w = hl.get_window('pid:{pid}'); \
+         if w then \
+           hl.dispatch(hl.dsp.focus({{window = 'pid:{pid}'}})); \
+           if w.fullscreen and w.fullscreen ~= 0 then \
+             hl.dispatch(hl.dsp.window.fullscreen({{mode = 1}})); \
              hl.dispatch(hl.dsp.window.float({{window = 'pid:{pid}', state = true}})); \
              hl.dispatch(hl.dsp.window.resize({{window = 'pid:{pid}', x = {width}, y = {height}, exact = true}})); \
-             hl.dispatch(hl.dsp.window.center({{window = 'pid:{pid}'}}))"
-        );
-        let lua_ok = std::process::Command::new("hyprctl")
-            .args(["eval", &lua])
+             hl.dispatch(hl.dsp.window.center({{window = 'pid:{pid}'}})); \
+           else \
+             hl.dispatch(hl.dsp.window.fullscreen({{mode = 1}})); \
+           end \
+         end"
+    );
+    let legacy_batch = format!(
+        "dispatch fullscreen 1; dispatch setfloating pid:{pid}; dispatch resizewindowpixel exact {width} {height},pid:{pid}"
+    );
+    let lua_ok = std::process::Command::new("hyprctl")
+        .args(["eval", &lua])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !lua_ok {
+        let _ = std::process::Command::new("hyprctl")
+            .args(["--batch", &legacy_batch])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if !lua_ok {
-            let legacy_batch = format!(
-                "dispatch fullscreen 1; dispatch setfloating pid:{pid}; dispatch resizewindowpixel exact {width} {height},pid:{pid}; dispatch centerwindow"
-            );
-            let _ = std::process::Command::new("hyprctl")
-                .args(["--batch", &legacy_batch])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        }
+            .spawn();
     }
 }
 
@@ -138,7 +141,11 @@ pub fn restore_hyprland_window_if_needed() {
     if is_hyprland_session() {
         let pid = std::process::id();
         let lua = format!(
-            "hl.dispatch(hl.dsp.window.move({{window = 'pid:{pid}', workspace = 'e+0'}}))"
+            "local w = hl.get_window('pid:{pid}'); \
+             if w then \
+               hl.dispatch(hl.dsp.window.move({{window = 'pid:{pid}', workspace = 'e+0'}})); \
+               hl.dispatch(hl.dsp.focus({{window = 'pid:{pid}'}})); \
+             end"
         );
         let legacy_arg = format!("e+0,pid:{pid}");
         hyprctl_eval_or_legacy(&lua, &["movetoworkspace", &legacy_arg]);
@@ -149,8 +156,17 @@ fn hide_window_cleanly(ctx: &egui::Context) -> bool {
     #[cfg(target_os = "linux")]
     if is_hyprland_session() {
         let pid = std::process::id();
+        // Mueve la ventana al workspace especial y cierra el overlay especial si Hyprland lo abrió
         let lua = format!(
-            "hl.dispatch(hl.dsp.window.move({{window = 'pid:{pid}', workspace = 'special:gallaseries', silent = true}}))"
+            "local w = hl.get_window('pid:{pid}'); \
+             if w then \
+               local mon = w.monitor; \
+               hl.dispatch(hl.dsp.window.move({{window = 'pid:{pid}', workspace = 'special:gallaseries', silent = true}})); \
+               local sw = hl.get_active_special_workspace(mon); \
+               if sw and sw.name == 'special:gallaseries' then \
+                 hl.dispatch(hl.dsp.workspace.toggle_special('gallaseries')); \
+               end \
+             end"
         );
         let legacy_arg = format!("special:gallaseries,pid:{pid}");
         hyprctl_eval_or_legacy(&lua, &["movetoworkspacesilent", &legacy_arg]);
@@ -477,7 +493,7 @@ impl GallaSeriesApp {
             } else {
                 (1060_u32, 725_u32)
             };
-            hyprctl_toggle_maximize(self.is_maximized, w, h);
+            hyprctl_toggle_maximize(w, h);
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
@@ -823,7 +839,7 @@ impl eframe::App for GallaSeriesApp {
             self.last_known_hw_master = (snap.master_volume, snap.master_muted);
         }
 
-        // Barra superior de navegación v2.0 (Logo + Tabs segmentados + Tema + Vista + Atajos + Controles de ventana)
+        // Barra superior de navegación v2.0 (Logo + Tabs segmentados + zona de arrastre + Tema + Vista + Atajos + Controles de ventana)
         egui::TopBottomPanel::top("top_nav")
             .frame(
                 egui::Frame::none()
@@ -832,20 +848,6 @@ impl eframe::App for GallaSeriesApp {
                     .stroke(Stroke::new(1.0_f32, theme.border_subtle)),
             )
             .show(ctx, |ui| {
-                // Permitir arrastrar la ventana desde la barra superior sin bordes
-                let bar_rect = ui.max_rect();
-                let bar_interact = ui.interact(
-                    bar_rect,
-                    egui::Id::new("top_nav_drag"),
-                    egui::Sense::click_and_drag(),
-                );
-                if bar_interact.drag_started_by(egui::PointerButton::Primary) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
-                if bar_interact.double_clicked() {
-                    self.toggle_maximize(ctx);
-                }
-
                 ui.horizontal(|ui| {
                     draw_brand_badge(ui, theme);
                     ui.add_space(2.0);
@@ -1073,6 +1075,21 @@ impl eframe::App for GallaSeriesApp {
                             .clicked()
                         {
                             self.toggle_mic_mute();
+                        }
+
+                        // Espacio libre central dedicado a arrastrar la ventana (sin interferir con ningún botón)
+                        let drag_w = ui.available_width();
+                        if drag_w > 12.0 {
+                            let (_drag_rect, drag_resp) = ui.allocate_exact_size(
+                                Vec2::new(drag_w, 26.0),
+                                egui::Sense::click_and_drag(),
+                            );
+                            if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+                            if drag_resp.double_clicked() {
+                                self.toggle_maximize(ctx);
+                            }
                         }
                     });
                 });
