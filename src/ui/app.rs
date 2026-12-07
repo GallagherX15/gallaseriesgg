@@ -44,19 +44,37 @@ fn is_wayland_session() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn hyprctl_dispatch(args: &[&str]) {
-    let _ = std::process::Command::new("hyprctl")
-        .arg("dispatch")
-        .args(args)
+fn hyprctl_eval_or_legacy(lua_code: &str, legacy_dispatch: &[&str]) {
+    let lua_ok = std::process::Command::new("hyprctl")
+        .args(["eval", lua_code])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !lua_ok && !legacy_dispatch.is_empty() {
+        let _ = std::process::Command::new("hyprctl")
+            .arg("dispatch")
+            .args(legacy_dispatch)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn hyprctl_float_and_resize(width: u32, height: u32, center: bool) {
     let pid = std::process::id();
-    let batch = if center {
+    let center_lua = if center {
+        format!("; hl.dispatch(hl.dsp.window.center({{window = 'pid:{pid}'}}))")
+    } else {
+        String::new()
+    };
+    let lua = format!(
+        "hl.dispatch(hl.dsp.window.float({{window = 'pid:{pid}', state = true}})); \
+         hl.dispatch(hl.dsp.window.resize({{window = 'pid:{pid}', x = {width}, y = {height}, exact = true}})){center_lua}"
+    );
+    let legacy_batch = if center {
         format!(
             "dispatch setfloating pid:{pid}; dispatch resizewindowpixel exact {width} {height},pid:{pid}; dispatch centerwindow"
         )
@@ -65,23 +83,81 @@ fn hyprctl_float_and_resize(width: u32, height: u32, center: bool) {
             "dispatch setfloating pid:{pid}; dispatch resizewindowpixel exact {width} {height},pid:{pid}"
         )
     };
-    let _ = std::process::Command::new("hyprctl")
-        .args(["--batch", &batch])
+    let lua_ok = std::process::Command::new("hyprctl")
+        .args(["eval", &lua])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .spawn();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !lua_ok {
+        let _ = std::process::Command::new("hyprctl")
+            .args(["--batch", &legacy_batch])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn hyprctl_toggle_maximize(expand: bool, width: u32, height: u32) {
+    let pid = std::process::id();
+    if expand {
+        let lua = "hl.dispatch(hl.dsp.window.fullscreen({mode = 'maximize'}))";
+        hyprctl_eval_or_legacy(lua, &["fullscreen", "1"]);
+    } else {
+        let lua = format!(
+            "hl.dispatch(hl.dsp.window.fullscreen({{mode = 'maximize'}})); \
+             hl.dispatch(hl.dsp.window.float({{window = 'pid:{pid}', state = true}})); \
+             hl.dispatch(hl.dsp.window.resize({{window = 'pid:{pid}', x = {width}, y = {height}, exact = true}})); \
+             hl.dispatch(hl.dsp.window.center({{window = 'pid:{pid}'}}))"
+        );
+        let lua_ok = std::process::Command::new("hyprctl")
+            .args(["eval", &lua])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !lua_ok {
+            let legacy_batch = format!(
+                "dispatch fullscreen 1; dispatch setfloating pid:{pid}; dispatch resizewindowpixel exact {width} {height},pid:{pid}; dispatch centerwindow"
+            );
+            let _ = std::process::Command::new("hyprctl")
+                .args(["--batch", &legacy_batch])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+        }
+    }
+}
+
+/// Restaura la ventana desde el workspace oculto de Hyprland (llamable desde el hilo de bandeja o IPC).
+pub fn restore_hyprland_window_if_needed() {
+    #[cfg(target_os = "linux")]
+    if is_hyprland_session() {
+        let pid = std::process::id();
+        let lua = format!(
+            "hl.dispatch(hl.dsp.window.move({{window = 'pid:{pid}', workspace = 'e+0'}}))"
+        );
+        let legacy_arg = format!("e+0,pid:{pid}");
+        hyprctl_eval_or_legacy(&lua, &["movetoworkspace", &legacy_arg]);
+    }
 }
 
 fn hide_window_cleanly(ctx: &egui::Context) -> bool {
     #[cfg(target_os = "linux")]
     if is_hyprland_session() {
-        let target = format!("special:gallaseries,pid:{}", std::process::id());
-        hyprctl_dispatch(&["movetoworkspacesilent", &target]);
+        let pid = std::process::id();
+        let lua = format!(
+            "hl.dispatch(hl.dsp.window.move({{window = 'pid:{pid}', workspace = 'special:gallaseries', silent = true}}))"
+        );
+        let legacy_arg = format!("special:gallaseries,pid:{pid}");
+        hyprctl_eval_or_legacy(&lua, &["movetoworkspacesilent", &legacy_arg]);
         return true;
     }
     if is_wayland_session() {
         // En Wayland genérico, Visible(false) suele dejar una superficie gris vacía en winit.
-        // Usamos Minimized(true) y mantenemos el render activo (nunca ventana gris).
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         return false;
     }
@@ -90,11 +166,7 @@ fn hide_window_cleanly(ctx: &egui::Context) -> bool {
 }
 
 fn restore_window_cleanly(ctx: &egui::Context) {
-    #[cfg(target_os = "linux")]
-    if is_hyprland_session() {
-        let target = format!("e+0,pid:{}", std::process::id());
-        hyprctl_dispatch(&["movetoworkspace", &target]);
-    }
+    restore_hyprland_window_if_needed();
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -204,6 +276,7 @@ fn spawn_external_wake_listener(
             while running.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((_stream, _)) => {
+                        restore_hyprland_window_if_needed();
                         show_flag.store(true, Ordering::Release);
                         ctx.request_repaint();
                     }
@@ -399,17 +472,12 @@ impl GallaSeriesApp {
         self.is_maximized = !self.is_maximized;
         #[cfg(target_os = "linux")]
         if is_hyprland_session() {
-            if self.is_maximized {
-                hyprctl_dispatch(&["fullscreen", "1"]);
+            let (w, h) = if self.cfg.compact_mode {
+                (800_u32, 480_u32)
             } else {
-                let (w, h) = if self.cfg.compact_mode {
-                    (800_u32, 480_u32)
-                } else {
-                    (1060_u32, 725_u32)
-                };
-                hyprctl_dispatch(&["fullscreen", "1"]);
-                hyprctl_float_and_resize(w, h, true);
-            }
+                (1060_u32, 725_u32)
+            };
+            hyprctl_toggle_maximize(self.is_maximized, w, h);
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));

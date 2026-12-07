@@ -6,4 +6,5 @@ Exec=gallaseriesgg
 Icon=gallaseriesgg
 Terminal=false
 Categories=AudioVideo;Audio;Mixer;
+StartupWMClass=gallaseriesgg
 StartupNotify=false

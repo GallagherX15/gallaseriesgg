@@ -576,6 +576,7 @@ fn build_tray_menu(
 }
 
 fn wake_window(ctx: &egui::Context) {
+    crate::ui::app::restore_hyprland_window_if_needed();
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
