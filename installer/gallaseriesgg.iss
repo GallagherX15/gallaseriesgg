@@ -1,5 +1,5 @@
 #define MyAppName "GallaSeries GG"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.2.0"
 #define MyAppPublisher "GallaSeries"
 #define MyAppExeName "gallaseriesgg.exe"
 
@@ -12,7 +12,7 @@ DefaultDirName={localappdata}\Programs\GallaSeriesGG
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..\dist
-OutputBaseFilename=GallaSeriesGG-Setup-0.1.0
+OutputBaseFilename=GallaSeriesGG-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64

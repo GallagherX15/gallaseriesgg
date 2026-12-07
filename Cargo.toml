@@ -1,6 +1,6 @@
 [package]
 name = "gallaseriesgg"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Mezclador de audio, ecualizador paramétrico de 10 bandas y supresor neuronal de ruido para Windows (alternativa ligera a SteelSeries GG Sonar)."
 license = "MIT"

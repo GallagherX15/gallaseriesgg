@@ -683,6 +683,42 @@ impl GallaSeriesApp {
             });
         self.show_hotkeys_modal = open;
     }
+
+    /// Permite redimensionar la ventana sin bordes (`decorations = false`) desde sus 8 bordes/esquinas
+    /// en Windows y escritorios flotantes de Linux.
+    fn handle_borderless_window_resize(&self, ctx: &egui::Context) {
+        if self.is_maximized || self.anim.dragging_app.is_some() {
+            return;
+        }
+        let rect = ctx.screen_rect();
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+            return;
+        };
+        let border = 6.0;
+        let left = pos.x <= rect.min.x + border;
+        let right = pos.x >= rect.max.x - border;
+        let top = pos.y <= rect.min.y + border;
+        let bottom = pos.y >= rect.max.y - border;
+
+        let dir = match (left, right, top, bottom) {
+            (true, _, true, _) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+            (_, true, true, _) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+            (true, _, _, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+            (_, true, _, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+            (true, _, _, _) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+            (_, true, _, _) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+            (_, _, true, _) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+            (_, _, _, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+
+        if let Some((resize_dir, cursor)) = dir {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+            }
+        }
+    }
 }
 
 impl eframe::App for GallaSeriesApp {
@@ -1301,6 +1337,7 @@ impl eframe::App for GallaSeriesApp {
             });
 
         self.render_hotkeys_modal(ctx, theme);
+        self.handle_borderless_window_resize(ctx);
 
         // Frame pacing adaptativo: 60 FPS fluidos con actividad/animaciones -> 10 FPS en reposo
         let repaint_ms = if needs_fast_repaint { 16 } else { 100 };
