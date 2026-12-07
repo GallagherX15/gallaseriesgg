@@ -122,19 +122,32 @@ mod imp {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("No se pudo crear ~/.config/autostart: {e}"))?;
             }
+            let exe_raw = exe.to_string_lossy();
+            // Escapar caracteres especiales según la especificación Desktop Entry (freedesktop.org)
+            let mut exe_escaped = String::with_capacity(exe_raw.len() + 8);
+            for ch in exe_raw.chars() {
+                match ch {
+                    '\\' | '"' | '`' | '$' => {
+                        exe_escaped.push('\\');
+                        exe_escaped.push(ch);
+                    }
+                    '%' => exe_escaped.push_str("%%"),
+                    c if c.is_control() => {}
+                    c => exe_escaped.push(c),
+                }
+            }
             let content = format!(
                 "[Desktop Entry]\n\
                  Type=Application\n\
                  Name=GallaSeries GG\n\
                  Comment=Mezclador de audio, EQ y supresión de ruido RNNoise\n\
-                 Exec=\"{}\" --minimized\n\
+                 Exec=\"{exe_escaped}\" --minimized\n\
                  Icon=gallaseriesgg\n\
                  Terminal=false\n\
                  Categories=AudioVideo;Audio;Mixer;\n\
                  X-GNOME-Autostart-enabled=true\n",
-                exe.display()
             );
-            fs::write(&path, content)
+            crate::config::write_atomic_secure(&path, &content)
                 .map_err(|e| format!("No se pudo escribir archivo autostart: {e}"))
         } else if path.exists() {
             fs::remove_file(&path)

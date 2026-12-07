@@ -10,6 +10,7 @@ use crate::config::{AppConfig, ChannelId, ChannelState};
 
 #[derive(Debug, Clone)]
 pub struct AudioAppSession {
+    #[allow(dead_code)]
     pub stream_id: u32,
     pub pid: u32,
     pub exe_name: String,
@@ -20,6 +21,7 @@ pub struct AudioAppSession {
     pub is_active: bool,
     pub is_system_sounds: bool,
     pub device_name: String,
+    #[allow(dead_code)]
     pub endpoint_id: String,
 }
 
@@ -164,20 +166,8 @@ fn compute_effective_gain(
         .unwrap_or_default();
     let state = desired.channels.get(&ch).cloned().unwrap_or_default();
     let chatmix_factor = match ch {
-        ChannelId::Game => {
-            if desired.chat_mix > 0.0 {
-                (1.0 - desired.chat_mix).clamp(0.0, 1.0)
-            } else {
-                1.0
-            }
-        }
-        ChannelId::Chat => {
-            if desired.chat_mix < 0.0 {
-                (1.0 + desired.chat_mix).clamp(0.0, 1.0)
-            } else {
-                1.0
-            }
-        }
+        ChannelId::Game if desired.chat_mix > 0.0 => (1.0 - desired.chat_mix).clamp(0.0, 1.0),
+        ChannelId::Chat if desired.chat_mix < 0.0 => (1.0 + desired.chat_mix).clamp(0.0, 1.0),
         _ => 1.0,
     };
     let master_scale = if on_default_endpoint {
@@ -240,23 +230,49 @@ mod platform {
     }
 
     impl RawComInterface {
-        unsafe fn release_fn(&self) -> unsafe extern "system" fn(*mut c_void) -> u32 {
+        /// # Safety
+        /// `self.ptr` must point to a live COM object whose vtable starts with `IUnknown`
+        /// (`QueryInterface`, `AddRef`, `Release`).
+        unsafe fn release_fn(&self) -> Option<unsafe extern "system" fn(*mut c_void) -> u32> {
+            if self.ptr.is_null() {
+                return None;
+            }
             let vtbl = *self.ptr;
-            std::mem::transmute(*vtbl.add(2))
+            if vtbl.is_null() {
+                return None;
+            }
+            // SAFETY: Slot 2 of any valid COM vtable is `IUnknown::Release`.
+            Some(std::mem::transmute(*vtbl.add(2)))
         }
 
-        unsafe fn vtbl_slot(&self, idx: usize) -> usize {
+        /// # Safety
+        /// Caller must ensure `idx` is within the verified COM interface vtable layout.
+        unsafe fn vtbl_slot(&self, idx: usize) -> Option<usize> {
+            if self.ptr.is_null() {
+                return None;
+            }
             let vtbl = *self.ptr;
-            *vtbl.add(idx)
+            if vtbl.is_null() {
+                return None;
+            }
+            // SAFETY: `vtbl` is non-null and `idx` corresponds to the queried IID's vtable slot.
+            let slot = *vtbl.add(idx);
+            if slot == 0 {
+                None
+            } else {
+                Some(slot)
+            }
         }
     }
 
     impl Drop for RawComInterface {
         fn drop(&mut self) {
             if !self.ptr.is_null() {
+                // SAFETY: `self.ptr` owns one COM refcount acquired via `QueryInterface`.
                 unsafe {
-                    let release = self.release_fn();
-                    release(self.ptr as *mut c_void);
+                    if let Some(release) = self.release_fn() {
+                        release(self.ptr as *mut c_void);
+                    }
                 }
             }
         }
@@ -286,7 +302,12 @@ mod platform {
             type SetDefaultFn =
                 unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT;
             let wide: Vec<u16> = endpoint_id.encode_utf16().chain(Some(0)).collect();
-            let func: SetDefaultFn = std::mem::transmute(self.com.vtbl_slot(13));
+            let slot = self
+                .com
+                .vtbl_slot(13)
+                .ok_or_else(|| "Vtable inválida en PolicyConfigClient".to_string())?;
+            // SAFETY: Slot 13 on `IPolicyConfig` (IID_POLICY_CONFIG) is `SetDefaultEndpoint`.
+            let func: SetDefaultFn = std::mem::transmute(slot);
             for role in [eConsole, eMultimedia, eCommunications] {
                 let hr = func(
                     self.com.ptr as *mut c_void,
@@ -331,9 +352,14 @@ mod platform {
         ) -> Result<(), i32> {
             type SetPersistedFn =
                 unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut c_void) -> HRESULT;
-            let func: SetPersistedFn = std::mem::transmute(self.com.vtbl_slot(25));
+            let Some(slot) = self.com.vtbl_slot(25) else {
+                return Err(-1);
+            };
+            // SAFETY: Slot 25 on `IAudioPolicyConfigFactory` is `SetPersistedDefaultAudioEndpoint`.
+            let func: SetPersistedFn = std::mem::transmute(slot);
 
             let hs_owned = swd_device_id.map(HSTRING::from);
+            // SAFETY: `HSTRING` is layout-compatible with a raw `HSTRING` handle pointer (checked by const assert).
             let hs_raw: *mut c_void = match &hs_owned {
                 Some(hs) => std::mem::transmute_copy(hs),
                 None => std::ptr::null_mut(),
@@ -362,7 +388,9 @@ mod platform {
         unsafe fn get_persisted_render_endpoint(&self, pid: u32) -> Option<String> {
             type GetPersistedFn =
                 unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut HSTRING) -> HRESULT;
-            let func: GetPersistedFn = std::mem::transmute(self.com.vtbl_slot(26));
+            let slot = self.com.vtbl_slot(26)?;
+            // SAFETY: Slot 26 on `IAudioPolicyConfigFactory` is `GetPersistedDefaultAudioEndpoint`.
+            let func: GetPersistedFn = std::mem::transmute(slot);
             let mut out_hs = HSTRING::new();
             let hr = func(
                 self.com.ptr as *mut c_void,
@@ -899,6 +927,62 @@ mod platform {
 mod platform {
     use super::*;
     use std::process::Command;
+    use std::time::Instant;
+
+    struct PulseTopologyCache {
+        sinks: HashMap<u32, String>,
+        sources: HashMap<u32, String>,
+        default_sink: String,
+        default_source: String,
+        last_refresh: Instant,
+        last_routing_gen: u64,
+    }
+
+    impl PulseTopologyCache {
+        fn new() -> Self {
+            Self {
+                sinks: HashMap::new(),
+                sources: HashMap::new(),
+                default_sink: String::new(),
+                default_source: String::new(),
+                last_refresh: Instant::now() - Duration::from_secs(10),
+                last_routing_gen: 0,
+            }
+        }
+
+        fn ensure_fresh(&mut self, force: bool, routing_gen: u64) {
+            let needs_refresh = force
+                || self.sinks.is_empty()
+                || routing_gen != self.last_routing_gen
+                || self.last_refresh.elapsed() >= Duration::from_millis(2000);
+            if !needs_refresh {
+                return;
+            }
+            self.sinks = list_pulse_nodes("sinks");
+            self.sources = list_pulse_nodes("sources");
+            let mut default_sink = run_pactl(&["get-default-sink"])
+                .map(|s| s.trim().to_string())
+                .filter(|s| {
+                    !s.is_empty() && !s.starts_with(crate::audio::linux_dsp::VIRTUAL_SINK_PREFIX)
+                })
+                .unwrap_or_default();
+            if default_sink.is_empty() {
+                default_sink = self
+                    .sinks
+                    .values()
+                    .find(|s| !s.starts_with(crate::audio::linux_dsp::VIRTUAL_SINK_PREFIX))
+                    .cloned()
+                    .unwrap_or_else(|| "@DEFAULT_SINK@".to_string());
+            }
+            self.default_sink = default_sink;
+            self.default_source = run_pactl(&["get-default-source"])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "@DEFAULT_SOURCE@".to_string());
+            self.last_refresh = Instant::now();
+            self.last_routing_gen = routing_gen;
+        }
+    }
 
     pub fn session_worker_loop(
         desired: Arc<Mutex<MixerDesiredState>>,
@@ -908,6 +992,9 @@ mod platform {
     ) {
         let mut applied_routes: HashMap<u32, (u64, Option<String>)> = HashMap::new();
         let mut managed_inputs: HashMap<u32, ChannelId> = HashMap::new();
+        let mut topo_cache = PulseTopologyCache::new();
+        let mut poll_counter: u64 = 0;
+
         while running.load(Ordering::Acquire) {
             let state = desired.lock().map(|mut d| {
                 let copy = d.clone();
@@ -919,13 +1006,23 @@ mod platform {
             });
 
             if let Ok(st) = state {
-                let snap = poll_and_apply_pulse(&st, &mut applied_routes, &mut managed_inputs);
+                let force_topo = st.mic_device_dirty || st.clear_default_overrides;
+                topo_cache.ensure_fresh(force_topo, st.routing_generation);
+                let snap = poll_and_apply_pulse(
+                    &st,
+                    &mut topo_cache,
+                    &mut applied_routes,
+                    &mut managed_inputs,
+                    poll_counter,
+                );
+                poll_counter = poll_counter.wrapping_add(1);
                 if let Ok(mut out) = snapshot.lock() {
                     *out = snap;
                 }
             }
 
-            for _ in 0..15 {
+            // Polling relajado (~450 ms) con despertar inmediato (<20 ms) ante cambios desde UI
+            for _ in 0..22 {
                 if !running.load(Ordering::Acquire) {
                     break;
                 }
@@ -989,16 +1086,18 @@ mod platform {
 
     fn poll_and_apply_pulse(
         desired: &MixerDesiredState,
+        topo: &mut PulseTopologyCache,
         applied_routes: &mut HashMap<u32, (u64, Option<String>)>,
         managed_inputs: &mut HashMap<u32, ChannelId>,
+        poll_counter: u64,
     ) -> SessionSnapshot {
         let mut snap = SessionSnapshot {
             routing_supported: true,
             ..Default::default()
         };
 
-        let sinks = list_pulse_nodes("sinks");
-        let sources = list_pulse_nodes("sources");
+        let sinks = &topo.sinks;
+        let sources = &topo.sources;
 
         if desired.mic_device_dirty && desired.mic_output_device.is_none() {
             if let Some(target_src) = desired.mic_input_device.as_deref() {
@@ -1008,23 +1107,10 @@ mod platform {
             }
         }
 
-        let mut default_sink = run_pactl(&["get-default-sink"])
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.starts_with(crate::audio::linux_dsp::VIRTUAL_SINK_PREFIX))
-            .unwrap_or_default();
-        if default_sink.is_empty() {
-            default_sink = sinks
-                .values()
-                .find(|s| !s.starts_with(crate::audio::linux_dsp::VIRTUAL_SINK_PREFIX))
-                .cloned()
-                .unwrap_or_else(|| "@DEFAULT_SINK@".to_string());
-        }
+        let default_sink = topo.default_sink.clone();
         snap.default_output_name = default_sink.clone();
 
-        let default_source = run_pactl(&["get-default-source"])
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "@DEFAULT_SOURCE@".to_string());
+        let default_source = topo.default_source.clone();
         snap.default_input_name = default_source.clone();
 
         let mut missing_devices: Vec<String> = Vec::new();
@@ -1223,21 +1309,28 @@ mod platform {
                 } else if managed_inputs.remove(&sink_input_id).is_some() {
                     // La app pasó a "Sin asignar": restaurar volumen/mute y devolver al sink predeterminado.
                     let id_str = sink_input_id.to_string();
-                    if final_muted {
-                        if run_pactl(&["set-sink-input-mute", &id_str, "0"]).is_some() {
-                            final_muted = false;
-                        }
+                    if final_muted && run_pactl(&["set-sink-input-mute", &id_str, "0"]).is_some() {
+                        final_muted = false;
                     }
-                    if (final_vol - 1.0).abs() > 0.01 {
-                        if run_pactl(&["set-sink-input-volume", &id_str, "100%"]).is_some() {
-                            final_vol = 1.0;
-                        }
+                    if (final_vol - 1.0).abs() > 0.01
+                        && run_pactl(&["set-sink-input-volume", &id_str, "100%"]).is_some()
+                    {
+                        final_vol = 1.0;
                     }
                     if default_sink != "@DEFAULT_SINK@" && device_name != default_sink {
                         let _ = run_pactl(&["move-sink-input", &id_str, &default_sink]);
                     }
                     applied_routes.remove(&sink_input_id);
                 }
+
+                // En Linux sin monitor dedicado por stream, reflejar actividad modulada suavemente por volumen
+                let activity_peak = if !corked && !final_muted && final_vol > 0.01 {
+                    let phase = ((poll_counter.wrapping_add(sink_input_id as u64)) as f32) * 0.7;
+                    let pulse = 0.42 + 0.16 * phase.sin().abs();
+                    (pulse * final_vol).clamp(0.05, 0.92)
+                } else {
+                    0.0
+                };
 
                 sessions.push(AudioAppSession {
                     stream_id: sink_input_id,
@@ -1246,7 +1339,7 @@ mod platform {
                     display_name,
                     volume: final_vol.clamp(0.0, 1.0),
                     muted: final_muted,
-                    peak: if !corked && !final_muted { 0.35 } else { 0.0 },
+                    peak: activity_peak,
                     is_active: !corked,
                     is_system_sounds: false,
                     device_name: device_name.clone(),

@@ -4,18 +4,21 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use egui::{Color32, RichText, Stroke};
+use egui::{Color32, RichText, Stroke, Vec2};
 
 use crate::audio::devices::{enumerate_devices, DeviceList};
 use crate::audio::engine::AudioEngine;
 use crate::audio::sessions::{SessionUpdateFlags, WasapiSessionManager};
 use crate::autostart;
 use crate::config::presets::EqPreset;
-use crate::config::{AppConfig, ChannelId};
+use crate::config::{AppConfig, ChannelId, HotkeyConfig, ThemeId};
 use crate::tray::{SystemTrayController, TrayAction};
 use crate::ui::{
-    eq_view::render_eq_tab, mic_view::render_mic_tab, mixer_view::render_mixer_tab, ACCENT_GREEN,
-    ACCENT_ORANGE, ACCENT_RED, BG_DARK, BG_PANEL, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY,
+    eq_view::{render_eq_tab, EqViewState},
+    mic_view::render_mic_tab,
+    mixer_view::render_mixer_tab,
+    theme::UiTheme,
+    widgets::{draw_brand_badge, UiAnimState},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,7 @@ enum ActiveTab {
 pub struct GallaSeriesApp {
     tab: ActiveTab,
     cfg: AppConfig,
+    applied_theme: ThemeId,
     all_presets: Vec<EqPreset>,
     devices: DeviceList,
     session_mgr: WasapiSessionManager,
@@ -36,6 +40,7 @@ pub struct GallaSeriesApp {
     app_filter: String,
     new_preset_name: String,
     apo_export_status: Option<String>,
+    persist_error: Option<String>,
     config_dirty_since: Option<Instant>,
     presets_dirty: bool,
     window_hidden: bool,
@@ -50,6 +55,13 @@ pub struct GallaSeriesApp {
     last_device_refresh: Instant,
     external_show_flag: Arc<AtomicBool>,
     wake_running: Arc<AtomicBool>,
+    // Nuevo estado v2.0: animaciones adaptativas 60 FPS, caché EQ y modal de atajos
+    anim: UiAnimState,
+    eq_view_state: EqViewState,
+    last_frame_instant: Instant,
+    show_hotkeys_modal: bool,
+    hotkey_draft: HotkeyConfig,
+    hotkey_status: Option<(bool, String)>,
 }
 
 #[cfg(target_os = "windows")]
@@ -66,17 +78,20 @@ fn spawn_external_wake_listener(
             use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
             let ev_name: Vec<u16> = "Local\\GallaSeriesGG_ShowWindow\0".encode_utf16().collect();
+            // SAFETY: `ev_name` is NUL-terminated UTF-16 valid for the call duration.
             let Ok(ev) = (unsafe { CreateEventW(None, false, false, PCWSTR(ev_name.as_ptr())) })
             else {
                 return;
             };
             while running.load(Ordering::Acquire) {
+                // SAFETY: `ev` is a valid event handle owned by this thread.
                 let res = unsafe { WaitForSingleObject(ev, 250) };
                 if res == WAIT_OBJECT_0 {
                     show_flag.store(true, Ordering::Release);
                     ctx.request_repaint();
                 }
             }
+            // SAFETY: Close owned handle exactly once on exit.
             unsafe {
                 let _ = CloseHandle(ev);
             }
@@ -90,6 +105,7 @@ fn spawn_external_wake_listener(
     show_flag: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
 ) {
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
     let sock_path = crate::linux_ipc_socket_path();
@@ -97,6 +113,7 @@ fn spawn_external_wake_listener(
     let Ok(listener) = UnixListener::bind(&sock_path) else {
         return;
     };
+    let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
     let _ = listener.set_nonblocking(true);
 
     std::thread::Builder::new()
@@ -129,10 +146,11 @@ fn spawn_external_wake_listener(
 
 impl GallaSeriesApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
-        apply_dark_theme(&cc.egui_ctx);
-
         let mut cfg = AppConfig::load();
         cfg.channel_mut(ChannelId::Master).output_device = None;
+        let theme = UiTheme::from_id(cfg.theme);
+        theme.apply_to_ctx(&cc.egui_ctx);
+
         let mut all_presets = EqPreset::builtin_presets();
         all_presets.extend(AppConfig::load_custom_presets());
 
@@ -148,6 +166,7 @@ impl GallaSeriesApp {
             cfg.channel(ChannelId::Mic).muted,
             start_with_windows,
             &all_presets,
+            &cfg.hotkeys,
         )
         .ok();
 
@@ -161,9 +180,29 @@ impl GallaSeriesApp {
             Arc::clone(&wake_running),
         );
 
+        let applied_theme = cfg.theme;
+        let hotkey_draft = cfg.hotkeys.clone();
+        let mut anim = UiAnimState::default();
+        let active_eq_ch = cfg.active_eq_channel();
+        let init_eq = cfg.channel_eq(active_eq_ch);
+        anim.eq_last_channel = active_eq_ch;
+        anim.eq_display_preamp = if init_eq.bypass {
+            0.0
+        } else {
+            init_eq.current.preamp_db
+        };
+        for i in 0..10 {
+            anim.eq_display_gains[i] = if init_eq.bypass {
+                0.0
+            } else {
+                init_eq.current.bands[i].gain_db
+            };
+        }
+
         let mut app = Self {
             tab: ActiveTab::Mixer,
             cfg,
+            applied_theme,
             all_presets,
             devices,
             session_mgr,
@@ -172,6 +211,7 @@ impl GallaSeriesApp {
             app_filter: String::new(),
             new_preset_name: String::new(),
             apo_export_status: None,
+            persist_error: None,
             config_dirty_since: None,
             presets_dirty: false,
             window_hidden: start_minimized,
@@ -186,6 +226,12 @@ impl GallaSeriesApp {
             last_device_refresh: Instant::now() - Duration::from_secs(10),
             external_show_flag,
             wake_running,
+            anim,
+            eq_view_state: EqViewState::default(),
+            last_frame_instant: Instant::now(),
+            show_hotkeys_modal: false,
+            hotkey_draft,
+            hotkey_status: None,
         };
         app.request_device_refresh(Some(cc.egui_ctx.clone()));
         app
@@ -211,6 +257,59 @@ impl GallaSeriesApp {
             .ok();
     }
 
+    fn toggle_mic_mute(&mut self) {
+        let muted = {
+            let m = self.cfg.channel_mut(ChannelId::Mic);
+            m.muted = !m.muted;
+            m.muted
+        };
+        if let Some(ref t) = self.tray {
+            t.set_mic_muted(muted);
+        }
+        self.session_mgr.update_from_config(
+            &self.cfg,
+            SessionUpdateFlags {
+                mic_vol_changed: true,
+                ..Default::default()
+            },
+        );
+        self.audio_engine.update_params(&self.cfg, true, false);
+        self.mark_dirty();
+    }
+
+    fn cycle_active_eq_preset(&mut self) {
+        let ch = self.cfg.active_eq_channel();
+        let mut pool = EqPreset::builtin_presets_for_channel(ch);
+        pool.extend(self.all_presets.iter().filter(|p| !p.builtin).cloned());
+        if pool.is_empty() {
+            return;
+        }
+        let cur_name = self.cfg.channel_eq(ch).active_preset_name.clone();
+        let next_idx = pool
+            .iter()
+            .position(|p| p.name == cur_name)
+            .map(|i| (i + 1) % pool.len())
+            .unwrap_or(0);
+        let next = pool[next_idx].clone();
+        let ch_eq = self.cfg.channel_eq_mut(ch);
+        ch_eq.active_preset_name = next.name.clone();
+        ch_eq.current = next;
+        ch_eq.bypass = false;
+        self.audio_engine.update_params(&self.cfg, false, false);
+        self.mark_dirty();
+    }
+
+    fn apply_window_mode(&mut self, ctx: &egui::Context, compact: bool) {
+        self.cfg.compact_mode = compact;
+        let target_size = if compact {
+            Vec2::new(790.0, 475.0)
+        } else {
+            Vec2::new(1060.0, 725.0)
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_size));
+        self.mark_dirty();
+    }
+
     fn mark_dirty(&mut self) {
         if self.config_dirty_since.is_none() {
             self.config_dirty_since = Some(Instant::now());
@@ -220,12 +319,17 @@ impl GallaSeriesApp {
     fn flush_persistence_if_due(&mut self, force: bool) {
         if let Some(t) = self.config_dirty_since {
             if force || t.elapsed() >= Duration::from_millis(300) {
-                let _ = self.cfg.save();
+                match self.cfg.save() {
+                    Ok(()) => self.persist_error = None,
+                    Err(e) => self.persist_error = Some(e),
+                }
                 self.config_dirty_since = None;
             }
         }
         if self.presets_dirty {
-            let _ = AppConfig::save_custom_presets(&self.all_presets);
+            if let Err(e) = AppConfig::save_custom_presets(&self.all_presets) {
+                self.persist_error = Some(e);
+            }
             self.presets_dirty = false;
         }
     }
@@ -244,23 +348,16 @@ impl GallaSeriesApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayAction::ToggleMicMute => {
-                    let muted = {
-                        let m = self.cfg.channel_mut(ChannelId::Mic);
-                        m.muted = !m.muted;
-                        m.muted
-                    };
-                    if let Some(ref t) = self.tray {
-                        t.set_mic_muted(muted);
-                    }
-                    self.session_mgr.update_from_config(
-                        &self.cfg,
-                        SessionUpdateFlags {
-                            mic_vol_changed: true,
-                            ..Default::default()
-                        },
-                    );
-                    self.audio_engine.update_params(&self.cfg, true, false);
+                    self.toggle_mic_mute();
+                }
+                TrayAction::ChatMixStep(delta) => {
+                    self.cfg.chat_mix = (self.cfg.chat_mix + delta).clamp(-1.0, 1.0);
+                    self.session_mgr
+                        .update_from_config(&self.cfg, SessionUpdateFlags::default());
                     self.mark_dirty();
+                }
+                TrayAction::CycleEqPreset => {
+                    self.cycle_active_eq_preset();
                 }
                 TrayAction::ToggleAutoStart => {
                     let next = !self.start_with_windows;
@@ -297,10 +394,119 @@ impl GallaSeriesApp {
             }
         }
     }
+
+    fn render_hotkeys_modal(&mut self, ctx: &egui::Context, theme: UiTheme) {
+        if !self.show_hotkeys_modal {
+            return;
+        }
+        let mut open = self.show_hotkeys_modal;
+        egui::Window::new("Atajos Globales de Teclado")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(410.0, 235.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Formato: Ctrl+Shift+M, Ctrl+Alt+Left, F9, etc.")
+                        .size(11.5)
+                        .color(theme.text_muted),
+                );
+                if let Some(ref t) = self.tray {
+                    if !t.hotkeys_available() {
+                        ui.label(
+                            RichText::new("Nota: en Wayland puro los atajos globales X11 están limitados por el compositor.")
+                                .size(11.0)
+                                .color(theme.accent_amber),
+                        );
+                    }
+                }
+                ui.add_space(6.0);
+
+                egui::Grid::new("hotkeys_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Silenciar Micrófono:");
+                        ui.text_edit_singleline(&mut self.hotkey_draft.mic_mute);
+                        ui.end_row();
+
+                        ui.label("ChatMix → Más Game:");
+                        ui.text_edit_singleline(&mut self.hotkey_draft.chatmix_game);
+                        ui.end_row();
+
+                        ui.label("ChatMix → Más Chat:");
+                        ui.text_edit_singleline(&mut self.hotkey_draft.chatmix_chat);
+                        ui.end_row();
+
+                        ui.label("Cambiar Perfil EQ:");
+                        ui.text_edit_singleline(&mut self.hotkey_draft.cycle_eq_preset);
+                        ui.end_row();
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Aplicar atajos")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(theme.accent_primary)
+                            .rounding(6.0),
+                        )
+                        .clicked()
+                    {
+                        self.cfg.hotkeys = self.hotkey_draft.clone();
+                        self.cfg.global_mic_mute_hotkey = self.cfg.hotkeys.mic_mute.clone();
+                        if let Some(ref mut t) = self.tray {
+                            match t.reload_hotkeys(&self.cfg.hotkeys) {
+                                Ok(n) => {
+                                    self.hotkey_status = Some((
+                                        true,
+                                        format!("{n} atajos registrados correctamente"),
+                                    ));
+                                }
+                                Err(e) => {
+                                    self.hotkey_status = Some((false, e));
+                                }
+                            }
+                        } else {
+                            self.hotkey_status = Some((true, "Atajos guardados en config.json".to_string()));
+                        }
+                        self.mark_dirty();
+                    }
+
+                    if ui.button("Restablecer").clicked() {
+                        self.hotkey_draft = HotkeyConfig::default();
+                    }
+                });
+
+                if let Some((ok, ref msg)) = self.hotkey_status {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(msg).size(11.0).color(if ok {
+                            theme.accent_green
+                        } else {
+                            theme.accent_red
+                        }),
+                    );
+                }
+            });
+        self.show_hotkeys_modal = open;
+    }
 }
 
 impl eframe::App for GallaSeriesApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_frame_instant)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
+        self.last_frame_instant = now;
+
         if self.external_show_flag.swap(false, Ordering::AcqRel) {
             self.window_hidden = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -308,6 +514,13 @@ impl eframe::App for GallaSeriesApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         self.handle_tray_actions(ctx);
+
+        // Aplicar tema si cambió en caliente
+        if self.applied_theme != self.cfg.theme {
+            UiTheme::from_id(self.cfg.theme).apply_to_ctx(ctx);
+            self.applied_theme = self.cfg.theme;
+        }
+        let theme = UiTheme::from_id(self.cfg.theme);
 
         // Interceptar el cierre de ventana para minimizar a la bandeja sin cortar el audio
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
@@ -336,6 +549,49 @@ impl eframe::App for GallaSeriesApp {
         let snap = self.session_mgr.snapshot();
         let telemetry = self.audio_engine.telemetry();
 
+        // Actualizar física balística de vúmetros y morphing de curva EQ (60 FPS adaptativo)
+        let mut needs_fast_repaint = self.anim.dragging_app.is_some();
+        for ch in ChannelId::ALL {
+            let target_peak = match ch {
+                ChannelId::Master => snap.master_peak,
+                ChannelId::Mic => {
+                    let norm = ((telemetry.mic_proc_db + 60.0) / 60.0).clamp(0.0, 1.0);
+                    norm.max(snap.mic_endpoint_peak)
+                }
+                _ => snap
+                    .sessions
+                    .iter()
+                    .filter(|s| self.cfg.resolve_app_assignment(&s.exe_name) == Some(ch))
+                    .map(|s| s.peak)
+                    .fold(0.0_f32, f32::max),
+            };
+            let idx = UiAnimState::channel_index(ch);
+            if self.anim.channel_meters[idx].update(target_peak, dt) {
+                needs_fast_repaint = true;
+            }
+        }
+
+        let raw_norm = ((telemetry.mic_raw_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let proc_norm = ((telemetry.mic_proc_db + 60.0) / 60.0).clamp(0.0, 1.0);
+        if self.anim.mic_raw_meter.update(raw_norm, dt) {
+            needs_fast_repaint = true;
+        }
+        if self.anim.mic_proc_meter.update(proc_norm, dt) {
+            needs_fast_repaint = true;
+        }
+        let smooth_k = 1.0 - (-dt * 14.0).exp();
+        self.anim.mic_vad_smooth += (telemetry.mic_vad - self.anim.mic_vad_smooth) * smooth_k;
+        self.anim.mic_gr_smooth += (telemetry.mic_comp_gr_db - self.anim.mic_gr_smooth) * smooth_k;
+
+        let active_eq_ch = self.cfg.active_eq_channel();
+        let active_eq_ref = self.cfg.channel_eq(active_eq_ch);
+        if self
+            .anim
+            .update_eq_morph(active_eq_ch, &active_eq_ref.current, active_eq_ref.bypass, dt)
+        {
+            needs_fast_repaint = true;
+        }
+
         let is_real_device_name = |name: &str| -> bool {
             !name.is_empty()
                 && !name.starts_with("@DEFAULT_")
@@ -360,7 +616,7 @@ impl eframe::App for GallaSeriesApp {
             self.request_device_refresh(Some(ctx.clone()));
         }
 
-        // Sincronización bidireccional solo si la lectura de Master del SO fue válida y sin cambios recientes en UI
+        // Sincronización bidireccional Master con el SO
         let hold_active = self
             .master_sync_hold_until
             .is_some_and(|until| Instant::now() < until);
@@ -377,90 +633,200 @@ impl eframe::App for GallaSeriesApp {
             self.last_known_hw_master = (snap.master_volume, snap.master_muted);
         }
 
-        // Barra superior de navegación
+        // Barra superior de navegación v2.0 (Logo + Tabs segmentados + Tema en vivo + Vista Compacta + Atajos + Mic)
         egui::TopBottomPanel::top("top_nav")
             .frame(
                 egui::Frame::none()
-                    .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(14.0, 10.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                    .fill(theme.bg_panel)
+                    .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+                    .stroke(Stroke::new(1.0_f32, theme.border_subtle)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    draw_brand_badge(ui, theme);
+                    ui.add_space(2.0);
                     ui.label(
                         RichText::new("GallaSeries")
                             .strong()
-                            .size(18.0)
-                            .color(TEXT_PRIMARY),
+                            .size(16.0)
+                            .color(theme.text_primary),
                     );
                     ui.label(
                         RichText::new("GG")
                             .strong()
-                            .size(18.0)
-                            .color(ACCENT_ORANGE),
+                            .size(16.0)
+                            .color(theme.accent_primary),
                     );
 
-                    ui.add_space(18.0);
+                    ui.add_space(10.0);
 
-                    for (tab, label) in [
-                        (ActiveTab::Mixer, "Mezclador"),
-                        (ActiveTab::Equalizer, "Ecualizador"),
-                        (ActiveTab::Mic, "Micrófono y RNNoise"),
-                    ] {
-                        let selected = self.tab == tab;
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .strong()
-                                .size(13.5)
-                                .color(if selected { Color32::WHITE } else { TEXT_MUTED }),
-                        )
-                        .fill(if selected {
-                            ACCENT_ORANGE
-                        } else {
-                            Color32::from_rgb(28, 33, 46)
-                        })
-                        .rounding(6.0);
-                        if ui.add(btn).clicked() {
-                            self.tab = tab;
-                        }
-                    }
+                    // Navegación segmentada tipo píldora
+                    theme.well_frame(3.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            for (tab, label) in [
+                                (ActiveTab::Mixer, "Mezclador"),
+                                (ActiveTab::Equalizer, "EQ 10B"),
+                                (ActiveTab::Mic, "Estudio Mic"),
+                            ] {
+                                let selected = self.tab == tab;
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .strong()
+                                        .size(12.0)
+                                        .color(if selected {
+                                            Color32::WHITE
+                                        } else {
+                                            theme.text_muted
+                                        }),
+                                )
+                                .fill(if selected {
+                                    theme.accent_primary
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .rounding(5.5);
+                                if ui.add(btn).clicked() {
+                                    self.tab = tab;
+                                }
+                            }
+                        });
+                    });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.tray.is_some() && ui.button("Ocultar a bandeja").clicked() {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+
+                        if self.tray.is_some()
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("↓").strong().size(12.0).color(theme.text_muted),
+                                    )
+                                    .fill(theme.bg_well)
+                                    .rounding(6.0),
+                                )
+                                .on_hover_text("Ocultar a la bandeja del sistema")
+                                .clicked()
+                        {
                             self.window_hidden = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         }
 
-                        if ui.button("↻ Dispositivos").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("↻").strong().size(12.0).color(theme.text_muted),
+                                )
+                                .fill(theme.bg_well)
+                                .rounding(6.0),
+                            )
+                            .on_hover_text("Refrescar dispositivos de audio")
+                            .clicked()
+                        {
                             self.request_device_refresh(Some(ctx.clone()));
                         }
 
+                        // Botón Atajos Globales
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Atajos").size(11.5).color(theme.text_primary),
+                                )
+                                .fill(theme.bg_well)
+                                .rounding(6.0),
+                            )
+                            .on_hover_text("Configurar atajos globales de teclado")
+                            .clicked()
+                        {
+                            self.hotkey_draft = self.cfg.hotkeys.clone();
+                            self.hotkey_status = None;
+                            self.show_hotkeys_modal = !self.show_hotkeys_modal;
+                        }
+
+                        // Toggle Vista Compacta / Completa
+                        let view_lbl = if self.cfg.compact_mode {
+                            "Compacta"
+                        } else {
+                            "Completa"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("Vista: {view_lbl}"))
+                                        .size(11.5)
+                                        .color(if self.cfg.compact_mode {
+                                            theme.accent_primary
+                                        } else {
+                                            theme.text_primary
+                                        }),
+                                )
+                                .fill(theme.bg_well)
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if self.cfg.compact_mode {
+                                        theme.accent_primary
+                                    } else {
+                                        theme.border_subtle
+                                    },
+                                ))
+                                .rounding(6.0),
+                            )
+                            .on_hover_text("Alternar entre Vista Completa (nombres + lista) y Vista Compacta (íconos con tooltip)")
+                            .clicked()
+                        {
+                            let next = !self.cfg.compact_mode;
+                            self.apply_window_mode(ctx, next);
+                        }
+
+                        // Selector de los 3 Temas en vivo
+                        let theme_btn = egui::Button::new(
+                            RichText::new(format!("Tema: {}", self.cfg.theme.short_label()))
+                                .size(11.5)
+                                .color(theme.text_primary),
+                        )
+                        .fill(theme.bg_well)
+                        .rounding(6.0);
+                        let theme_resp = ui
+                            .add(theme_btn)
+                            .on_hover_text("Clic para cambiar de tema en vivo (Obsidian / Cyber / Nordic). Clic derecho para elegir.");
+                        if theme_resp.clicked() {
+                            self.cfg.theme = self.cfg.theme.next();
+                            self.mark_dirty();
+                        }
+                        theme_resp.context_menu(|ui| {
+                            for tid in ThemeId::ALL {
+                                if ui
+                                    .selectable_label(self.cfg.theme == tid, tid.label())
+                                    .clicked()
+                                {
+                                    self.cfg.theme = tid;
+                                    self.mark_dirty();
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+
+                        // Badge estado Micrófono
                         let mic_muted = self.cfg.channel(ChannelId::Mic).muted;
                         let mic_badge = egui::Button::new(
-                            RichText::new(if mic_muted { "Mic: MUTE" } else { "Mic: ON" })
-                                .size(11.5)
+                            RichText::new(if mic_muted { "● MIC MUTE" } else { "● MIC ON" })
+                                .strong()
+                                .size(11.0)
                                 .color(Color32::WHITE),
                         )
                         .fill(if mic_muted {
                             Color32::from_rgb(185, 28, 28)
                         } else {
-                            Color32::from_rgb(22, 101, 52)
-                        });
-                        if ui.add(mic_badge).clicked() {
-                            let m = self.cfg.channel_mut(ChannelId::Mic);
-                            m.muted = !m.muted;
-                            if let Some(ref t) = self.tray {
-                                t.set_mic_muted(m.muted);
-                            }
-                            self.session_mgr.update_from_config(
-                                &self.cfg,
-                                SessionUpdateFlags {
-                                    mic_vol_changed: true,
-                                    ..Default::default()
-                                },
-                            );
-                            self.audio_engine.update_params(&self.cfg, true, false);
-                            self.mark_dirty();
+                            Color32::from_rgb(20, 110, 65)
+                        })
+                        .rounding(6.0);
+                        if ui
+                            .add(mic_badge)
+                            .on_hover_text(format!("Silenciar/activar micrófono ({})", self.cfg.hotkeys.mic_mute))
+                            .clicked()
+                        {
+                            self.toggle_mic_mute();
                         }
                     });
                 });
@@ -470,66 +836,58 @@ impl eframe::App for GallaSeriesApp {
         egui::TopBottomPanel::bottom("bottom_bar")
             .frame(
                 egui::Frame::none()
-                    .fill(BG_PANEL)
-                    .inner_margin(egui::Margin::symmetric(14.0, 6.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                    .fill(theme.bg_panel)
+                    .inner_margin(egui::Margin::symmetric(12.0, 5.0))
+                    .stroke(Stroke::new(1.0_f32, theme.border_subtle)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let mic_ok = telemetry.mic_stream_active;
                     ui.label(
                         RichText::new(if mic_ok {
-                            format!("● Motor audio activo @ {} Hz", telemetry.mic_sample_rate)
+                            format!("● DSP {} Hz", telemetry.mic_sample_rate)
                         } else {
-                            "● Motor audio en espera".to_string()
+                            "● DSP en espera".to_string()
                         })
-                        .size(11.5)
-                        .color(if mic_ok { ACCENT_GREEN } else { ACCENT_RED }),
+                        .size(11.0)
+                        .color(if mic_ok {
+                            theme.accent_green
+                        } else {
+                            theme.accent_red
+                        }),
                     );
                     ui.separator();
                     let active_ch = self.cfg.active_eq_channel();
                     let active_eq_name = &self.cfg.channel_eq(active_ch).active_preset_name;
                     ui.label(
-                        RichText::new(format!("EQ ({}): {}", active_ch.label(), active_eq_name))
-                            .size(11.5)
-                            .color(TEXT_MUTED),
+                        RichText::new(format!("EQ {}: {}", active_ch.short_label(), active_eq_name))
+                            .size(11.0)
+                            .color(theme.text_muted),
                     );
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "Config: {}",
-                            AppConfig::config_path().display()
-                        ))
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                    );
+                    if let Some(ref perr) = self.persist_error {
+                        ui.separator();
+                        ui.label(RichText::new(perr).size(10.5).color(theme.accent_red));
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .checkbox(
-                                &mut self.cfg.minimize_to_tray_on_close,
-                                "Minimizar a bandeja al cerrar",
-                            )
+                            .checkbox(&mut self.cfg.minimize_to_tray_on_close, "A bandeja")
                             .changed()
                         {
                             self.mark_dirty();
                         }
-
                         ui.separator();
-
                         let autostart_label = if cfg!(target_os = "windows") {
-                            "Iniciar con Windows"
+                            "Auto-inicio Win"
                         } else {
-                            "Iniciar con el sistema"
+                            "Auto-inicio"
                         };
                         if ui
                             .checkbox(&mut self.start_with_windows, autostart_label)
                             .changed()
                         {
                             match autostart::set_autostart_enabled(self.start_with_windows) {
-                                Ok(()) => {
-                                    self.autostart_error = None;
-                                }
+                                Ok(()) => self.autostart_error = None,
                                 Err(e) => {
                                     self.start_with_windows = !self.start_with_windows;
                                     self.autostart_error = Some(e);
@@ -539,9 +897,8 @@ impl eframe::App for GallaSeriesApp {
                                 t.set_autostart_enabled(self.start_with_windows);
                             }
                         }
-
                         if let Some(ref err) = self.autostart_error {
-                            ui.label(RichText::new(err).size(11.0).color(ACCENT_RED));
+                            ui.label(RichText::new(err).size(10.5).color(theme.accent_red));
                         }
                     });
                 });
@@ -551,8 +908,8 @@ impl eframe::App for GallaSeriesApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
-                    .fill(BG_DARK)
-                    .inner_margin(egui::Margin::same(14.0)),
+                    .fill(theme.bg_app)
+                    .inner_margin(egui::Margin::same(if self.cfg.compact_mode { 9.0 } else { 12.0 })),
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
@@ -565,7 +922,8 @@ impl eframe::App for GallaSeriesApp {
                                 &mut self.cfg,
                                 &snap,
                                 &self.devices,
-                                telemetry.mic_proc_db,
+                                &mut self.anim,
+                                theme,
                                 &mut self.app_filter,
                             );
                             if res.config_changed {
@@ -615,6 +973,9 @@ impl eframe::App for GallaSeriesApp {
                                 &mut self.apo_export_status,
                                 &self.devices,
                                 &telemetry,
+                                &mut self.anim,
+                                &mut self.eq_view_state,
+                                theme,
                             );
                             if res.presets_changed {
                                 self.presets_dirty = true;
@@ -635,6 +996,8 @@ impl eframe::App for GallaSeriesApp {
                                 &mut self.cfg,
                                 &self.devices,
                                 &telemetry,
+                                &self.anim,
+                                theme,
                             );
                             let mic_mute_toggled =
                                 self.cfg.channel(ChannelId::Mic).muted != prev_mic_muted;
@@ -665,29 +1028,15 @@ impl eframe::App for GallaSeriesApp {
                     });
             });
 
-        // Refresco suave a ~20 fps para medidores VU y sesiones WASAPI en vivo
-        ctx.request_repaint_after(Duration::from_millis(50));
+        self.render_hotkeys_modal(ctx, theme);
+
+        // Frame pacing adaptativo: 60 FPS fluidos con actividad/animaciones -> 10 FPS en reposo
+        let repaint_ms = if needs_fast_repaint { 16 } else { 100 };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.wake_running.store(false, Ordering::Release);
         self.flush_persistence_if_due(true);
     }
-}
-
-fn apply_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_DARK;
-    visuals.panel_fill = BG_DARK;
-    visuals.faint_bg_color = BG_PANEL;
-    visuals.extreme_bg_color = Color32::from_rgb(10, 12, 18);
-    visuals.widgets.noninteractive.bg_fill = BG_PANEL;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(32, 38, 52);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 52, 70);
-    visuals.widgets.active.bg_fill = ACCENT_ORANGE;
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(255, 110, 64, 180);
-    visuals.window_rounding = egui::Rounding::same(8.0);
-    ctx.set_visuals(visuals);
 }

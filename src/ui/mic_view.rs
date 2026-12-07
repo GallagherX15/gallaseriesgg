@@ -1,12 +1,10 @@
-use egui::{Color32, RichText, Stroke, Ui};
+use egui::{Color32, RichText, Stroke, Ui, Vec2};
 
 use crate::audio::devices::DeviceList;
 use crate::audio::engine::AudioTelemetry;
 use crate::config::{AppConfig, ChannelId};
-use crate::ui::{
-    draw_db_meter_bar, ACCENT_GREEN, ACCENT_ORANGE, ACCENT_RED, BG_CARD, BORDER_SUBTLE,
-    TEXT_MUTED, TEXT_PRIMARY,
-};
+use crate::ui::theme::UiTheme;
+use crate::ui::widgets::{draw_db_meter_with_threshold, UiAnimState};
 
 pub struct MicUiAction {
     pub config_changed: bool,
@@ -19,6 +17,8 @@ pub fn render_mic_tab(
     cfg: &mut AppConfig,
     devices: &DeviceList,
     telemetry: &AudioTelemetry,
+    anim: &UiAnimState,
+    theme: UiTheme,
 ) -> MicUiAction {
     let mut action = MicUiAction {
         config_changed: false,
@@ -26,395 +26,552 @@ pub fn render_mic_tab(
         mic_channel_changed: false,
     };
 
-    // 1. Dispositivos de entrada y salida + estado
-    egui::Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(8.0)
-        .inner_margin(12.0)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
+    let mic_accent = theme.channel_color(ChannelId::Mic);
+
+    // 1. Cadena DSP Interactiva en Tiempo Real (clic en cada etapa para activar/desactivar)
+    theme.card_frame(10.0, None).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Cadena Vocal en Tiempo Real (Zero-Alloc 48 kHz)")
+                    .strong()
+                    .size(13.0)
+                    .color(theme.text_primary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let status_col = if telemetry.mic_stream_active {
+                    theme.accent_green
+                } else {
+                    theme.accent_red
+                };
+                let out_tag = if telemetry.mic_output_active {
+                    " • Salida limpia ACTIVA"
+                } else {
+                    ""
+                };
                 ui.label(
-                    RichText::new("Cadena de Micrófono en Tiempo Real (48 kHz)")
-                        .strong()
-                        .size(14.0)
-                        .color(TEXT_PRIMARY),
+                    RichText::new(format!("● {}{out_tag}", telemetry.mic_status))
+                        .size(11.0)
+                        .color(status_col),
                 );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mic_muted = cfg.channel(ChannelId::Mic).muted;
-                    let mute_btn = egui::Button::new(
-                        RichText::new(if mic_muted {
-                            "MICRÓFONO SILENCIADO (Ctrl+Shift+M)"
-                        } else {
-                            "Silenciar Micrófono (Ctrl+Shift+M)"
-                        })
-                        .color(if mic_muted { Color32::WHITE } else { TEXT_PRIMARY }),
-                    )
-                    .fill(if mic_muted {
-                        Color32::from_rgb(185, 28, 28)
-                    } else {
-                        Color32::from_rgb(36, 43, 58)
-                    });
-                    if ui.add(mute_btn).clicked() {
-                        let m = cfg.channel_mut(ChannelId::Mic);
-                        m.muted = !m.muted;
+            });
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+
+            dsp_chain_pill(ui, "MIC", !cfg.channel(ChannelId::Mic).muted, mic_accent, theme, true);
+            ui.label(RichText::new("→").color(theme.text_muted));
+
+            if dsp_chain_pill(ui, "80Hz HPF", cfg.mic.hpf_enabled, theme.channel_color(ChannelId::Game), theme, false).clicked() {
+                cfg.mic.hpf_enabled = !cfg.mic.hpf_enabled;
+                action.config_changed = true;
+            }
+            ui.label(RichText::new("→").color(theme.text_muted));
+
+            if dsp_chain_pill(ui, "RNNoise IA", cfg.mic.rnnoise_enabled, theme.accent_primary, theme, false).clicked() {
+                cfg.mic.rnnoise_enabled = !cfg.mic.rnnoise_enabled;
+                action.config_changed = true;
+            }
+            ui.label(RichText::new("→").color(theme.text_muted));
+
+            if dsp_chain_pill(ui, "Noise Gate", cfg.mic.gate_enabled, theme.accent_amber, theme, false).clicked() {
+                cfg.mic.gate_enabled = !cfg.mic.gate_enabled;
+                action.config_changed = true;
+            }
+            ui.label(RichText::new("→").color(theme.text_muted));
+
+            if dsp_chain_pill(ui, "Compresor", cfg.mic.compressor_enabled, theme.channel_color(ChannelId::Media), theme, false).clicked() {
+                cfg.mic.compressor_enabled = !cfg.mic.compressor_enabled;
+                action.config_changed = true;
+            }
+            ui.label(RichText::new("→").color(theme.text_muted));
+
+            if dsp_chain_pill(ui, "EQ 10B", cfg.mic.apply_eq_to_mic, theme.channel_color(ChannelId::Chat), theme, false).clicked() {
+                cfg.mic.apply_eq_to_mic = !cfg.mic.apply_eq_to_mic;
+                action.config_changed = true;
+            }
+            ui.label(RichText::new("→").color(theme.text_muted));
+
+            if dsp_chain_pill(ui, "Limitador", cfg.mic.limiter_enabled, theme.accent_green, theme, false).clicked() {
+                cfg.mic.limiter_enabled = !cfg.mic.limiter_enabled;
+                action.config_changed = true;
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Entrada:").size(11.5).color(theme.text_muted));
+            let in_label = cfg
+                .mic
+                .input_device
+                .as_deref()
+                .map(|n| devices.display_label(true, n))
+                .unwrap_or("Predeterminado del sistema");
+            egui::ComboBox::from_id_salt("mic_in_dev")
+                .selected_text(in_label)
+                .width(235.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            cfg.mic.input_device.is_none(),
+                            "Predeterminado del sistema",
+                        )
+                        .clicked()
+                    {
+                        cfg.mic.input_device = None;
                         action.config_changed = true;
-                        action.mic_channel_changed = true;
+                        action.rebuild_mic_audio = true;
+                    }
+                    for d in &devices.inputs {
+                        let tag = if d.is_default { " [Predet.]" } else { "" };
+                        if ui
+                            .selectable_label(
+                                cfg.mic.input_device.as_deref() == Some(&d.name),
+                                format!("{}{tag}", d.label),
+                            )
+                            .clicked()
+                        {
+                            cfg.mic.input_device = Some(d.name.clone());
+                            action.config_changed = true;
+                            action.rebuild_mic_audio = true;
+                        }
                     }
                 });
-            });
 
-            ui.add_space(6.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Micrófono de entrada:").color(TEXT_MUTED));
-                let in_label = cfg
-                    .mic
-                    .input_device
-                    .as_deref()
-                    .map(|n| devices.display_label(true, n))
-                    .unwrap_or("Predeterminado del sistema");
-                egui::ComboBox::from_id_salt("mic_in_dev")
-                    .selected_text(in_label)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new("Salida limpia / Cable Virtual:").size(11.5).color(theme.text_muted));
+            let out_label = cfg
+                .mic
+                .output_device
+                .as_deref()
+                .map(|n| devices.display_label(false, n))
+                .unwrap_or("Predeterminada (solo Sidetone)");
+            egui::ComboBox::from_id_salt("mic_out_dev")
+                .selected_text(out_label)
+                .width(235.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(
+                            cfg.mic.output_device.is_none(),
+                            "Predeterminada (solo si Sidetone activo)",
+                        )
+                        .clicked()
+                    {
+                        cfg.mic.output_device = None;
+                        action.config_changed = true;
+                        action.rebuild_mic_audio = true;
+                    }
+                    for d in &devices.outputs {
+                        let tag = if d.is_virtual_cable {
+                            " [Cable Virtual]"
+                        } else if d.is_default {
+                            " [Predet.]"
+                        } else {
+                            ""
+                        };
                         if ui
                             .selectable_label(
-                                cfg.mic.input_device.is_none(),
-                                "Predeterminado del sistema",
+                                cfg.mic.output_device.as_deref() == Some(&d.name),
+                                format!("{}{tag}", d.label),
                             )
                             .clicked()
                         {
-                            cfg.mic.input_device = None;
+                            cfg.mic.output_device = Some(d.name.clone());
                             action.config_changed = true;
                             action.rebuild_mic_audio = true;
                         }
-                        for d in &devices.inputs {
-                            let tag = if d.is_default { " [Predet.]" } else { "" };
-                            if ui
-                                .selectable_label(
-                                    cfg.mic.input_device.as_deref() == Some(&d.name),
-                                    format!("{}{tag}", d.label),
-                                )
-                                .clicked()
-                            {
-                                cfg.mic.input_device = Some(d.name.clone());
-                                action.config_changed = true;
-                                action.rebuild_mic_audio = true;
-                            }
-                        }
-                    });
+                    }
+                });
 
-                ui.add_space(12.0);
-                ui.label(
-                    RichText::new("Salida limpia / Cable Virtual:").color(TEXT_MUTED),
-                );
-                let out_label = cfg
-                    .mic
-                    .output_device
-                    .as_deref()
-                    .map(|n| devices.display_label(false, n))
-                    .unwrap_or("Predeterminada (solo si Sidetone activo)");
-                egui::ComboBox::from_id_salt("mic_out_dev")
-                    .selected_text(out_label)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(
-                                cfg.mic.output_device.is_none(),
-                                "Predeterminada (solo si Sidetone activo)",
-                            )
-                            .clicked()
-                        {
-                            cfg.mic.output_device = None;
-                            action.config_changed = true;
-                            action.rebuild_mic_audio = true;
-                        }
-                        for d in &devices.outputs {
-                            let tag = if d.is_virtual_cable {
-                                " [Cable Virtual]"
-                            } else if d.is_default {
-                                " [Predet.]"
-                            } else {
-                                ""
-                            };
-                            if ui
-                                .selectable_label(
-                                    cfg.mic.output_device.as_deref() == Some(&d.name),
-                                    format!("{}{tag}", d.label),
-                                )
-                                .clicked()
-                            {
-                                cfg.mic.output_device = Some(d.name.clone());
-                                action.config_changed = true;
-                                action.rebuild_mic_audio = true;
-                            }
-                        }
-                    });
-            });
-
-            ui.add_space(6.0);
-            let status_color = if telemetry.mic_stream_active {
-                ACCENT_GREEN
-            } else {
-                ACCENT_RED
-            };
-            let out_tag = if telemetry.mic_output_active {
-                "  |  Salida limpia: ACTIVA"
-            } else {
-                ""
-            };
-            ui.label(
-                RichText::new(format!("Estado motor: {}{out_tag}", telemetry.mic_status))
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let mic_muted = cfg.channel(ChannelId::Mic).muted;
+                let mute_btn = egui::Button::new(
+                    RichText::new(if mic_muted {
+                        "MIC SILENCIADO"
+                    } else {
+                        "Silenciar Mic"
+                    })
+                    .strong()
                     .size(11.5)
-                    .color(status_color),
+                    .color(if mic_muted { Color32::WHITE } else { theme.text_primary }),
+                )
+                .fill(if mic_muted {
+                    Color32::from_rgb(190, 32, 42)
+                } else {
+                    theme.bg_well
+                })
+                .rounding(6.0);
+                if ui.add(mute_btn).clicked() {
+                    let m = cfg.channel_mut(ChannelId::Mic);
+                    m.muted = !m.muted;
+                    action.config_changed = true;
+                    action.mic_channel_changed = true;
+                }
+            });
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // 2. Vúmetros en vivo con línea interactiva del umbral de Noise Gate + VAD + Compresor GR
+    theme.card_frame(11.0, None).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Monitor de Entrada vs Salida Limpia")
+                    .strong()
+                    .size(13.0)
+                    .color(theme.text_primary),
+            );
+            ui.label(
+                RichText::new("Arrastra la línea naranja 'GATE' directamente sobre la barra")
+                    .size(11.0)
+                    .color(theme.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (gate_txt, gate_col) = if !cfg.mic.gate_enabled {
+                    ("GATE: OFF", theme.text_muted)
+                } else if telemetry.mic_gate_open {
+                    ("● GATE ABIERTA", theme.accent_green)
+                } else {
+                    ("○ GATE CERRADA", theme.text_muted)
+                };
+                ui.label(RichText::new(gate_txt).strong().size(11.5).color(gate_col));
+            });
+        });
+
+        ui.add_space(6.0);
+        let bar_w = (ui.available_width() - 210.0).max(180.0);
+
+        // Barra cruda con marcador visual del umbral de Noise Gate
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(105.0, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new("Entrada cruda:").size(11.5).color(theme.text_muted));
+                },
+            );
+            let thresh_opt = if cfg.mic.gate_enabled {
+                Some(&mut cfg.mic.gate_threshold_db)
+            } else {
+                None
+            };
+            if draw_db_meter_with_threshold(
+                ui,
+                anim.mic_raw_meter,
+                Vec2::new(bar_w, 19.0),
+                theme.channel_color(ChannelId::Game),
+                thresh_opt,
+                theme,
+            ) {
+                action.config_changed = true;
+            }
+            ui.label(
+                RichText::new(format!("{:.1} dBFS", telemetry.mic_raw_db))
+                    .monospace()
+                    .size(11.5)
+                    .color(theme.text_primary),
             );
         });
 
+        ui.add_space(5.0);
+
+        // Barra salida procesada limpia
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(105.0, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new("Salida limpia:").size(11.5).color(theme.text_muted));
+                },
+            );
+            draw_db_meter_with_threshold(
+                ui,
+                anim.mic_proc_meter,
+                Vec2::new(bar_w, 19.0),
+                theme.accent_green,
+                None,
+                theme,
+            );
+            ui.label(
+                RichText::new(format!("{:.1} dBFS", telemetry.mic_proc_db))
+                    .monospace()
+                    .size(11.5)
+                    .color(theme.accent_green),
+            );
+        });
+
+        ui.add_space(7.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Voz IA (VAD):").size(11.5).color(theme.text_muted));
+            ui.add(
+                egui::ProgressBar::new(anim.mic_vad_smooth.clamp(0.0, 1.0))
+                    .desired_width(140.0)
+                    .fill(theme.accent_primary)
+                    .text(format!("{:.0}%", anim.mic_vad_smooth * 100.0)),
+            );
+
+            ui.add_space(14.0);
+            ui.label(RichText::new("Compresión (GR):").size(11.5).color(theme.text_muted));
+            let gr_norm = (-anim.mic_gr_smooth / 18.0).clamp(0.0, 1.0);
+            ui.add(
+                egui::ProgressBar::new(gr_norm)
+                    .desired_width(140.0)
+                    .fill(theme.channel_color(ChannelId::Media))
+                    .text(format!("{:.1} dB", anim.mic_gr_smooth)),
+            );
+        });
+    });
+
     ui.add_space(8.0);
 
-    // 2. Medidores VU en tiempo real (Crudo vs Procesado + VAD + Noise Gate)
-    egui::Frame::none()
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .rounding(8.0)
-        .inner_margin(12.0)
-        .show(ui, |ui| {
-            ui.label(RichText::new("Medidores en vivo (VU Meter)").strong().color(TEXT_PRIMARY));
+    // 3. Tres tarjetas modulares de estudio: IA+HPF+Ganancia | Noise Gate | Compresor+Limitador
+    ui.columns(3, |cols| {
+        // Columna 1: Supresión IA + Filtro 80Hz + Ganancia + Sidetone
+        theme.card_frame(11.0, None).show(&mut cols[0], |ui| {
+            ui.label(
+                RichText::new("IA + Corte 80 Hz + Ganancia")
+                    .strong()
+                    .size(12.5)
+                    .color(theme.text_primary),
+            );
             ui.add_space(6.0);
 
-            let bar_w = (ui.available_width() - 210.0).max(160.0);
-
-            ui.horizontal(|ui| {
-                ui.set_min_width(120.0);
-                ui.label(RichText::new("Entrada cruda:").color(TEXT_MUTED));
-                draw_db_meter_bar(
-                    ui,
-                    telemetry.mic_raw_db,
-                    bar_w,
-                    16.0,
-                    Color32::from_rgb(56, 189, 248),
-                );
-                ui.label(
-                    RichText::new(format!("{:.1} dBFS", telemetry.mic_raw_db))
-                        .monospace()
-                        .color(TEXT_PRIMARY),
-                );
-            });
-
-            ui.add_space(4.0);
-
-            ui.horizontal(|ui| {
-                ui.set_min_width(120.0);
-                ui.label(RichText::new("Salida limpia:").color(TEXT_MUTED));
-                draw_db_meter_bar(ui, telemetry.mic_proc_db, bar_w, 16.0, ACCENT_GREEN);
-                ui.label(
-                    RichText::new(format!("{:.1} dBFS", telemetry.mic_proc_db))
-                        .monospace()
-                        .color(TEXT_PRIMARY),
-                );
-            });
+            if ui
+                .checkbox(&mut cfg.mic.rnnoise_enabled, "Supresión RNNoise IA (48 kHz)")
+                .changed()
+            {
+                action.config_changed = true;
+            }
+            if ui
+                .checkbox(&mut cfg.mic.hpf_enabled, "Filtro 80 Hz (anti-pop / golpes mesa)")
+                .changed()
+            {
+                action.config_changed = true;
+            }
+            if ui
+                .checkbox(&mut cfg.mic.apply_eq_to_mic, "Aplicar EQ 10 bandas al Mic")
+                .changed()
+            {
+                action.config_changed = true;
+            }
 
             ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Ganancia: {:+.1} dB", cfg.mic.input_gain_db))
+                    .monospace()
+                    .size(11.5)
+                    .color(theme.accent_primary),
+            );
+            if ui
+                .add(
+                    egui::Slider::new(&mut cfg.mic.input_gain_db, -12.0..=24.0)
+                        .show_value(false)
+                        .step_by(0.5),
+                )
+                .changed()
+            {
+                action.config_changed = true;
+            }
 
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Detección de voz (RNNoise VAD):").color(TEXT_MUTED));
-                ui.add(
-                    egui::ProgressBar::new(telemetry.mic_vad.clamp(0.0, 1.0))
-                        .desired_width(170.0)
-                        .fill(ACCENT_ORANGE)
-                        .text(format!("{:.0}%", telemetry.mic_vad * 100.0)),
-                );
-                ui.add_space(16.0);
-                let gate_lbl = if !cfg.mic.gate_enabled {
-                    RichText::new("Noise Gate: DESACTIVADO").color(TEXT_MUTED)
-                } else if telemetry.mic_gate_open {
-                    RichText::new("Noise Gate: ABIERTA (voz pasando)").strong().color(ACCENT_GREEN)
+            ui.add_space(8.0);
+            let sidetone_btn = egui::Button::new(
+                RichText::new(if cfg.mic.sidetone_enabled {
+                    "Sidetone / Monitor ACTIVO"
                 } else {
-                    RichText::new("Noise Gate: CERRADA (silencio)").color(TEXT_MUTED)
-                };
-                ui.label(gate_lbl);
+                    "Activar Sidetone / Escucharme"
+                })
+                .strong()
+                .size(11.5)
+                .color(if cfg.mic.sidetone_enabled {
+                    Color32::WHITE
+                } else {
+                    theme.text_primary
+                }),
+            )
+            .fill(if cfg.mic.sidetone_enabled {
+                Color32::from_rgb(16, 125, 88)
+            } else {
+                theme.bg_well
+            })
+            .rounding(6.0)
+            .min_size(Vec2::new(ui.available_width(), 28.0));
+            if ui.add(sidetone_btn).clicked() {
+                cfg.mic.sidetone_enabled = !cfg.mic.sidetone_enabled;
+                action.config_changed = true;
+                action.rebuild_mic_audio = true;
+            }
+        });
+
+        // Columna 2: Puerta de Ruido (Noise Gate)
+        theme.card_frame(11.0, None).show(&mut cols[1], |ui| {
+            ui.label(
+                RichText::new("Puerta de Ruido (Noise Gate)")
+                    .strong()
+                    .size(12.5)
+                    .color(theme.text_primary),
+            );
+            ui.add_space(6.0);
+
+            if ui
+                .checkbox(&mut cfg.mic.gate_enabled, "Activar Noise Gate (histéresis 2.5 dB)")
+                .changed()
+            {
+                action.config_changed = true;
+            }
+
+            ui.add_space(6.0);
+            ui.add_enabled_ui(cfg.mic.gate_enabled, |ui| {
+                ui.label(
+                    RichText::new(format!("Umbral: {:.1} dB", cfg.mic.gate_threshold_db))
+                        .monospace()
+                        .size(11.5)
+                        .color(theme.accent_amber),
+                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut cfg.mic.gate_threshold_db, -60.0..=-10.0)
+                            .show_value(false)
+                            .step_by(0.5),
+                    )
+                    .changed()
+                {
+                    action.config_changed = true;
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Ataque: {:.1} ms", cfg.mic.gate_attack_ms))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme.text_muted),
+                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut cfg.mic.gate_attack_ms, 0.5..=50.0)
+                            .show_value(false)
+                            .step_by(0.5),
+                    )
+                    .changed()
+                {
+                    action.config_changed = true;
+                }
+
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("Liberación: {:.0} ms", cfg.mic.gate_release_ms))
+                        .monospace()
+                        .size(11.0)
+                        .color(theme.text_muted),
+                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut cfg.mic.gate_release_ms, 20.0..=500.0)
+                            .show_value(false)
+                            .step_by(5.0),
+                    )
+                    .changed()
+                {
+                    action.config_changed = true;
+                }
             });
         });
 
-    ui.add_space(8.0);
-
-    // 3. Controles DSP (RNNoise, Noise Gate, Ganancia, Limitador, Sidetone)
-    ui.columns(2, |cols| {
-        // Columna izquierda: RNNoise + Ganancia + Sidetone
-        egui::Frame::none()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .rounding(8.0)
-            .inner_margin(12.0)
-            .show(&mut cols[0], |ui| {
+        // Columna 3: Compresor Vocal Pro + Limitador Suave
+        theme.card_frame(11.0, None).show(&mut cols[2], |ui| {
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Supresión Neuronal y Monitoreo")
+                    RichText::new("Compresor Vocal + Limitador")
                         .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(6.0);
-
-                if ui
-                    .checkbox(
-                        &mut cfg.mic.rnnoise_enabled,
-                        "Supresión de ruido RNNoise (nnnoiseless @ 48 kHz)",
-                    )
-                    .changed()
-                {
-                    action.config_changed = true;
-                }
-                ui.label(
-                    RichText::new("Elimina ventiladores, teclado mecánico y ruido de fondo usando red neuronal en CPU (<2% CPU).")
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label("Ganancia de entrada (dB):");
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut cfg.mic.input_gain_db, -12.0..=24.0)
-                                .suffix(" dB")
-                                .step_by(0.5),
-                        )
-                        .changed()
-                    {
-                        action.config_changed = true;
-                    }
-                });
-
-                ui.add_space(4.0);
-                if ui
-                    .checkbox(
-                        &mut cfg.mic.limiter_enabled,
-                        "Limitador suave anticlipping (-0.5 dBFS)",
-                    )
-                    .changed()
-                {
-                    action.config_changed = true;
-                }
-
-                if ui
-                    .checkbox(
-                        &mut cfg.mic.apply_eq_to_mic,
-                        "Aplicar Ecualizador de 10 bandas al micrófono",
-                    )
-                    .changed()
-                {
-                    action.config_changed = true;
-                }
-
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-
-                let sidetone_btn = egui::Button::new(
-                    RichText::new(if cfg.mic.sidetone_enabled {
-                        "🎧 Sidetone / Monitor ACTIVO (escuchándote)"
-                    } else {
-                        "🎧 Activar Sidetone / Monitor de prueba"
-                    })
-                    .color(if cfg.mic.sidetone_enabled {
-                        Color32::WHITE
-                    } else {
-                        TEXT_PRIMARY
-                    }),
-                )
-                .fill(if cfg.mic.sidetone_enabled {
-                    Color32::from_rgb(16, 125, 88)
-                } else {
-                    Color32::from_rgb(36, 43, 58)
-                });
-                if ui.add(sidetone_btn).clicked() {
-                    cfg.mic.sidetone_enabled = !cfg.mic.sidetone_enabled;
-                    action.config_changed = true;
-                    action.rebuild_mic_audio = true;
-                }
-                ui.label(
-                    RichText::new("Para enviar este micrófono limpio a Discord/OBS sin auriculares, instala VB-Cable y selecciona 'CABLE Input' en Salida limpia.")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
+                        .size(12.5)
+                        .color(theme.text_primary),
                 );
             });
+            ui.add_space(6.0);
 
-        // Columna derecha: Noise Gate
-        egui::Frame::none()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-            .rounding(8.0)
-            .inner_margin(12.0)
-            .show(&mut cols[1], |ui| {
+            if ui
+                .checkbox(&mut cfg.mic.compressor_enabled, "Compresor Broadcast (ClearCast)")
+                .changed()
+            {
+                action.config_changed = true;
+            }
+            ui.label(
+                RichText::new("Nivela susurros y gritos automáticamente con compensación de ganancia.")
+                    .size(11.0)
+                    .color(theme.text_muted),
+            );
+
+            ui.add_space(6.0);
+            ui.add_enabled_ui(cfg.mic.compressor_enabled, |ui| {
+                let pct = (cfg.mic.compressor_amount * 100.0).round();
                 ui.label(
-                    RichText::new("Puerta de Ruido (Noise Gate)")
-                        .strong()
-                        .color(TEXT_PRIMARY),
+                    RichText::new(format!("Intensidad: {pct:.0}%"))
+                        .monospace()
+                        .size(11.5)
+                        .color(theme.channel_color(ChannelId::Media)),
                 );
-                ui.add_space(6.0);
-
                 if ui
-                    .checkbox(&mut cfg.mic.gate_enabled, "Activar Noise Gate")
+                    .add(
+                        egui::Slider::new(&mut cfg.mic.compressor_amount, 0.0..=1.0)
+                            .show_value(false)
+                            .step_by(0.01),
+                    )
                     .changed()
                 {
                     action.config_changed = true;
                 }
-
-                ui.add_space(8.0);
-                ui.add_enabled_ui(cfg.mic.gate_enabled, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Umbral (Threshold):");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut cfg.mic.gate_threshold_db, -80.0..=-10.0)
-                                    .suffix(" dB")
-                                    .step_by(0.5),
-                            )
-                            .changed()
-                        {
-                            action.config_changed = true;
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Ataque (Attack):      ");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut cfg.mic.gate_attack_ms, 0.5..=50.0)
-                                    .suffix(" ms")
-                                    .step_by(0.5),
-                            )
-                            .changed()
-                        {
-                            action.config_changed = true;
-                        }
-                    });
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Liberación (Release):");
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut cfg.mic.gate_release_ms, 20.0..=500.0)
-                                    .suffix(" ms")
-                                    .step_by(5.0),
-                            )
-                            .changed()
-                        {
-                            action.config_changed = true;
-                        }
-                    });
-                });
-
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Consejo: habla normal y ajusta el umbral justo por encima del ruido de fondo para cortar respiración o clics cuando no hablas.")
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
             });
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut cfg.mic.limiter_enabled, "Limitador anticlipping (-0.5 dBFS)")
+                .changed()
+            {
+                action.config_changed = true;
+            }
+        });
     });
 
     action
+}
+
+fn dsp_chain_pill(
+    ui: &mut Ui,
+    label: &str,
+    active: bool,
+    accent: Color32,
+    theme: UiTheme,
+    readonly: bool,
+) -> egui::Response {
+    let text_col = if active {
+        theme.text_primary
+    } else {
+        theme.text_muted
+    };
+    let dot = if active { "● " } else { "○ " };
+    let btn = egui::Button::new(
+        RichText::new(format!("{dot}{label}"))
+            .strong()
+            .size(11.0)
+            .color(text_col),
+    )
+    .fill(if active {
+        UiTheme::with_alpha(accent, 45)
+    } else {
+        theme.bg_well
+    })
+    .stroke(Stroke::new(
+        1.1_f32,
+        if active { accent } else { theme.border_subtle },
+    ))
+    .rounding(7.0);
+
+    let resp = ui.add(btn);
+    if !readonly {
+        resp.clone().on_hover_text(format!("Clic para activar/desactivar {label}"));
+    }
+    resp
 }

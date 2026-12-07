@@ -12,10 +12,12 @@ use cpal::{Device, SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
-use crate::config::{AppConfig, ChannelEqConfig, ChannelId, EqConfig, MicConfig};
+use crate::config::{AppConfig, ChannelEqConfig, ChannelId, EqConfig, MicConfig, MicDspParams};
 use crate::dsp::denoise::MicDenoiser;
 use crate::dsp::eq::EqChain;
-use crate::dsp::gate::{db_to_linear, linear_to_db, NoiseGate, SoftLimiter};
+use crate::dsp::gate::{
+    db_to_linear, linear_to_db, HighPassFilter, NoiseGate, SoftLimiter, VoiceCompressor,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct AudioTelemetry {
@@ -23,6 +25,7 @@ pub struct AudioTelemetry {
     pub mic_proc_db: f32,
     pub mic_vad: f32,
     pub mic_gate_open: bool,
+    pub mic_comp_gr_db: f32,
     pub mic_sample_rate: u32,
     pub mic_stream_active: bool,
     pub mic_output_active: bool,
@@ -34,6 +37,8 @@ pub struct AudioTelemetry {
 
 pub struct SharedAudioParams {
     pub mic_cfg: Mutex<MicConfig>,
+    /// Parámetros DSP escalares `Copy` (cero asignaciones heap en el hilo RT de audio).
+    pub mic_dsp: Mutex<MicDspParams>,
     pub eq_cfg: Mutex<EqConfig>,
     pub mic_eq: Mutex<ChannelEqConfig>,
     pub active_eq: Mutex<ChannelEqConfig>,
@@ -46,6 +51,7 @@ pub struct SharedAudioParams {
     pub raw_db_bits: AtomicU32,
     pub proc_db_bits: AtomicU32,
     pub vad_bits: AtomicU32,
+    pub comp_gr_db_bits: AtomicU32,
     pub gate_open: AtomicBool,
     pub mic_sr: AtomicU32,
     pub mic_active: AtomicBool,
@@ -67,6 +73,7 @@ impl SharedAudioParams {
             track_eqs.insert(ch, cfg.channel_eq(ch).clone());
         }
         Self {
+            mic_dsp: Mutex::new(cfg.mic.to_dsp_params()),
             mic_cfg: Mutex::new(cfg.mic.clone()),
             eq_cfg: Mutex::new(cfg.eq.clone()),
             mic_eq: Mutex::new(cfg.channel_eq(ChannelId::Mic).clone()),
@@ -79,6 +86,7 @@ impl SharedAudioParams {
             raw_db_bits: AtomicU32::new((-60.0_f32).to_bits()),
             proc_db_bits: AtomicU32::new((-60.0_f32).to_bits()),
             vad_bits: AtomicU32::new(0.0_f32.to_bits()),
+            comp_gr_db_bits: AtomicU32::new(0.0_f32.to_bits()),
             gate_open: AtomicBool::new(false),
             mic_sr: AtomicU32::new(48000),
             mic_active: AtomicBool::new(false),
@@ -128,6 +136,9 @@ impl AudioEngine {
     }
 
     pub fn update_params(&self, cfg: &AppConfig, rebuild_mic: bool, rebuild_eq: bool) {
+        if let Ok(mut d) = self.params.mic_dsp.lock() {
+            *d = cfg.mic.to_dsp_params();
+        }
         if let Ok(mut m) = self.params.mic_cfg.lock() {
             *m = cfg.mic.clone();
         }
@@ -175,6 +186,7 @@ impl AudioEngine {
             mic_proc_db: f32::from_bits(self.params.proc_db_bits.load(Ordering::Relaxed)),
             mic_vad: f32::from_bits(self.params.vad_bits.load(Ordering::Relaxed)),
             mic_gate_open: self.params.gate_open.load(Ordering::Relaxed),
+            mic_comp_gr_db: f32::from_bits(self.params.comp_gr_db_bits.load(Ordering::Relaxed)),
             mic_sample_rate: self.params.mic_sr.load(Ordering::Relaxed),
             mic_stream_active: self.params.mic_active.load(Ordering::Relaxed),
             mic_output_active: self.params.mic_out_active.load(Ordering::Relaxed),
@@ -499,18 +511,21 @@ fn start_mic_pipeline(params: &Arc<SharedAudioParams>) -> Option<ActiveMicStream
         }
     }
 
-    let mut denoiser = MicDenoiser::new(in_sr, mic_cfg.rnnoise_enabled);
+    let mut local_dsp = mic_cfg.to_dsp_params();
+    let mut hpf = HighPassFilter::new(in_sr, 80.0, local_dsp.hpf_enabled);
+    let mut denoiser = MicDenoiser::new(in_sr, local_dsp.rnnoise_enabled);
     let mut gate = NoiseGate::new(in_sr);
     gate.configure(
-        mic_cfg.gate_enabled,
-        mic_cfg.gate_threshold_db,
-        mic_cfg.gate_attack_ms,
-        mic_cfg.gate_release_ms,
+        local_dsp.gate_enabled,
+        local_dsp.gate_threshold_db,
+        local_dsp.gate_attack_ms,
+        local_dsp.gate_release_ms,
     );
+    let mut compressor =
+        VoiceCompressor::new(in_sr, local_dsp.compressor_enabled, local_dsp.compressor_amount);
     let mut eq_chain = EqChain::new(in_sr, &mic_eq.current, mic_eq.bypass);
-    let mut limiter = SoftLimiter::new(mic_cfg.limiter_enabled);
+    let mut limiter = SoftLimiter::new(local_dsp.limiter_enabled);
 
-    let mut local_mic_cfg = mic_cfg;
     let mut last_epoch = params.params_epoch.load(Ordering::Acquire);
     let mut mono_buf: Vec<f32> = Vec::with_capacity(2048);
 
@@ -519,18 +534,21 @@ fn start_mic_pipeline(params: &Arc<SharedAudioParams>) -> Option<ActiveMicStream
     let push_to_output = out_stream_opt.is_some();
 
     let mut process_mono_block = move |mono: &mut [f32]| {
+        // Cero asignaciones heap en hilo RT: `MicDspParams` es Copy.
         let cur_epoch = p_in.params_epoch.load(Ordering::Acquire);
         if cur_epoch != last_epoch {
-            if let Ok(m) = p_in.mic_cfg.try_lock() {
-                local_mic_cfg = m.clone();
-                denoiser.set_enabled(local_mic_cfg.rnnoise_enabled);
+            if let Ok(d) = p_in.mic_dsp.try_lock() {
+                local_dsp = *d;
+                hpf.set_enabled(local_dsp.hpf_enabled);
+                denoiser.set_enabled(local_dsp.rnnoise_enabled);
                 gate.configure(
-                    local_mic_cfg.gate_enabled,
-                    local_mic_cfg.gate_threshold_db,
-                    local_mic_cfg.gate_attack_ms,
-                    local_mic_cfg.gate_release_ms,
+                    local_dsp.gate_enabled,
+                    local_dsp.gate_threshold_db,
+                    local_dsp.gate_attack_ms,
+                    local_dsp.gate_release_ms,
                 );
-                limiter.set_enabled(local_mic_cfg.limiter_enabled);
+                compressor.configure(local_dsp.compressor_enabled, local_dsp.compressor_amount);
+                limiter.set_enabled(local_dsp.limiter_enabled);
                 if let Ok(e) = p_in.mic_eq.try_lock() {
                     eq_chain.update(&e.current, e.bypass);
                     last_epoch = cur_epoch;
@@ -543,27 +561,28 @@ fn start_mic_pipeline(params: &Arc<SharedAudioParams>) -> Option<ActiveMicStream
         let gain_lin = if ch_mute {
             0.0
         } else {
-            ch_vol * db_to_linear(local_mic_cfg.input_gain_db)
+            ch_vol * db_to_linear(local_dsp.input_gain_db)
         };
 
-        // 1. Nivel crudo de entrada + ganancia
+        // 1. Nivel crudo de entrada + ganancia + filtro pasa-altos 80 Hz
         let mut raw_peak = 0.0_f32;
         for s in mono.iter_mut() {
             let raw = s.abs();
             if raw > raw_peak {
                 raw_peak = raw;
             }
-            *s *= gain_lin;
+            *s = hpf.process_sample(*s * gain_lin);
         }
 
         // 2. RNNoise (480 muestras @ 48 kHz)
         denoiser.process_block(mono);
 
-        // 3. Noise Gate + EQ opcional + Limitador suave
+        // 3. Noise Gate + Compresor vocal + EQ opcional + Limitador suave
         let mut proc_peak = 0.0_f32;
         for s in mono.iter_mut() {
             let mut x = gate.process_sample(*s);
-            if local_mic_cfg.apply_eq_to_mic {
+            x = compressor.process_sample(x);
+            if local_dsp.apply_eq_to_mic {
                 x = eq_chain.process_mono(x);
             }
             x = limiter.process_sample(x);
@@ -584,6 +603,10 @@ fn start_mic_pipeline(params: &Arc<SharedAudioParams>) -> Option<ActiveMicStream
             .store(linear_to_db(proc_peak).clamp(-60.0, 0.0).to_bits(), Ordering::Relaxed);
         p_in.vad_bits
             .store(denoiser.last_vad().to_bits(), Ordering::Relaxed);
+        p_in.comp_gr_db_bits.store(
+            compressor.last_gain_reduction_db().to_bits(),
+            Ordering::Relaxed,
+        );
         p_in.gate_open.store(gate.is_open(), Ordering::Relaxed);
     };
 

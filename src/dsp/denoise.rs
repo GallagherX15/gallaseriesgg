@@ -4,10 +4,12 @@ use nnnoiseless::{DenoiseState, FRAME_SIZE};
 
 const RNNOISE_RATE: f32 = 48_000.0;
 const PCM_SCALE: f32 = 32_767.0;
+/// Límite duro (~80 ms) para evitar crecimiento sin cota ni realocaciones en el hilo RT.
+const MAX_FIFO_LEN: usize = FRAME_SIZE * 8;
 
 /// Envoltorio en tiempo real sobre `nnnoiseless` (RNNoise puro en Rust).
 /// Acumula muestras en frames de 480 @ 48 kHz (10 ms) independientemente del tamaño
-/// de buffer del dispositivo WASAPI, con remuestreo lineal ligero si la tasa no es 48 kHz.
+/// de buffer del dispositivo, con remuestreo lineal ligero si la tasa no es 48 kHz.
 pub struct MicDenoiser {
     state: Box<DenoiseState<'static>>,
     enabled: bool,
@@ -26,14 +28,14 @@ pub struct MicDenoiser {
 
 impl MicDenoiser {
     pub fn new(input_sample_rate: f32, enabled: bool) -> Self {
-        let mut out_fifo = VecDeque::with_capacity(FRAME_SIZE * 4);
+        let mut out_fifo = VecDeque::with_capacity(MAX_FIFO_LEN);
         // Precargar 1 frame de ceros (10 ms) para evitar underrun en el primer callback
-        out_fifo.extend(std::iter::repeat(0.0).take(FRAME_SIZE));
+        out_fifo.extend(std::iter::repeat_n(0.0, FRAME_SIZE));
         Self {
             state: DenoiseState::new(),
             enabled,
             input_sample_rate: input_sample_rate.max(8000.0),
-            in_fifo: VecDeque::with_capacity(FRAME_SIZE * 4),
+            in_fifo: VecDeque::with_capacity(MAX_FIFO_LEN),
             out_fifo,
             frame_in: [0.0; FRAME_SIZE],
             frame_out: [0.0; FRAME_SIZE],
@@ -56,7 +58,7 @@ impl MicDenoiser {
             self.input_sample_rate = sr;
             self.in_fifo.clear();
             self.out_fifo.clear();
-            self.out_fifo.extend(std::iter::repeat(0.0).take(FRAME_SIZE));
+            self.out_fifo.extend(std::iter::repeat_n(0.0, FRAME_SIZE));
             self.resample_phase = 0.0;
         }
     }
@@ -69,6 +71,14 @@ impl MicDenoiser {
         }
     }
 
+    #[inline]
+    fn push_bounded(fifo: &mut VecDeque<f32>, val: f32) {
+        if fifo.len() >= MAX_FIFO_LEN {
+            let _ = fifo.pop_front();
+        }
+        fifo.push_back(val);
+    }
+
     /// Procesa un bloque mono en [-1.0, 1.0] in-place.
     pub fn process_block(&mut self, samples: &mut [f32]) {
         if !self.enabled {
@@ -79,14 +89,15 @@ impl MicDenoiser {
         if (self.input_sample_rate - RNNOISE_RATE).abs() < 1.0 {
             // Ruta nativa a 48 kHz sin remuestreo
             for &s in samples.iter() {
-                self.in_fifo.push_back(s * PCM_SCALE);
+                let clean = if s.is_finite() { s } else { 0.0 };
+                Self::push_bounded(&mut self.in_fifo, clean * PCM_SCALE);
                 while self.in_fifo.len() >= FRAME_SIZE {
                     for dst in &mut self.frame_in {
                         *dst = self.in_fifo.pop_front().unwrap_or(0.0);
                     }
                     self.last_vad = self.state.process_frame(&mut self.frame_out, &self.frame_in);
                     for &out_s in &self.frame_out {
-                        self.out_fifo.push_back((out_s / PCM_SCALE).clamp(-1.5, 1.5));
+                        Self::push_bounded(&mut self.out_fifo, (out_s / PCM_SCALE).clamp(-1.5, 1.5));
                     }
                 }
             }
@@ -99,13 +110,15 @@ impl MicDenoiser {
             let step_in = self.input_sample_rate as f64 / RNNOISE_RATE as f64;
 
             for &s in samples.iter() {
+                let clean = if s.is_finite() { s } else { 0.0 };
                 while self.resample_phase < 1.0 {
-                    let interp = self.prev_sample + (s - self.prev_sample) * (self.resample_phase as f32);
-                    self.in_fifo.push_back(interp * PCM_SCALE);
+                    let interp = self.prev_sample
+                        + (clean - self.prev_sample) * (self.resample_phase as f32);
+                    Self::push_bounded(&mut self.in_fifo, interp * PCM_SCALE);
                     self.resample_phase += step_in;
                 }
                 self.resample_phase -= 1.0;
-                self.prev_sample = s;
+                self.prev_sample = clean;
 
                 while self.in_fifo.len() >= FRAME_SIZE {
                     for dst in &mut self.frame_in {
@@ -113,7 +126,7 @@ impl MicDenoiser {
                     }
                     self.last_vad = self.state.process_frame(&mut self.frame_out, &self.frame_in);
                     for &out_s in &self.frame_out {
-                        self.out_fifo.push_back((out_s / PCM_SCALE).clamp(-1.5, 1.5));
+                        Self::push_bounded(&mut self.out_fifo, (out_s / PCM_SCALE).clamp(-1.5, 1.5));
                     }
                 }
             }
@@ -126,7 +139,11 @@ impl MicDenoiser {
                     }
                     self.out_resample_phase -= 1.0;
                 }
-                let next_s = self.out_fifo.front().copied().unwrap_or(self.out_prev_sample);
+                let next_s = self
+                    .out_fifo
+                    .front()
+                    .copied()
+                    .unwrap_or(self.out_prev_sample);
                 let frac = self.out_resample_phase as f32;
                 *s = self.out_prev_sample + (next_s - self.out_prev_sample) * frac;
                 self.out_resample_phase += step_out;

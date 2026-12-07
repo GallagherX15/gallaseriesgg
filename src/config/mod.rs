@@ -2,12 +2,76 @@ pub mod presets;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 
+use crate::dsp::gate::sanitize_f32;
 use presets::EqPreset;
+
+const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB límite anti-OOM
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ThemeId {
+    #[default]
+    ObsidianStudio,
+    SonarCyber,
+    NordicConsole,
+}
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 3] = [
+        ThemeId::ObsidianStudio,
+        ThemeId::SonarCyber,
+        ThemeId::NordicConsole,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeId::ObsidianStudio => "Obsidian Studio",
+            ThemeId::SonarCyber => "Sonar Cyber",
+            ThemeId::NordicConsole => "Nordic Console",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ThemeId::ObsidianStudio => "Obsidian",
+            ThemeId::SonarCyber => "Cyber",
+            ThemeId::NordicConsole => "Nordic",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ThemeId::ObsidianStudio => ThemeId::SonarCyber,
+            ThemeId::SonarCyber => ThemeId::NordicConsole,
+            ThemeId::NordicConsole => ThemeId::ObsidianStudio,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub mic_mute: String,
+    pub chatmix_game: String,
+    pub chatmix_chat: String,
+    pub cycle_eq_preset: String,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            mic_mute: "Ctrl+Shift+M".to_string(),
+            chatmix_game: "Ctrl+Alt+Left".to_string(),
+            chatmix_chat: "Ctrl+Alt+Right".to_string(),
+            cycle_eq_preset: "Ctrl+Shift+E".to_string(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ChannelId {
@@ -56,9 +120,20 @@ impl ChannelId {
         }
     }
 
+    pub fn short_label(self) -> &'static str {
+        match self {
+            ChannelId::Master => "Master",
+            ChannelId::Game => "Game",
+            ChannelId::Chat => "Chat",
+            ChannelId::Media => "Media",
+            ChannelId::Aux => "Aux",
+            ChannelId::Mic => "Mic",
+        }
+    }
+
     pub fn accent_rgb(self) -> [u8; 3] {
         match self {
-            ChannelId::Master => [255, 110, 64],
+            ChannelId::Master => [255, 107, 61],
             ChannelId::Game => [56, 189, 248],
             ChannelId::Chat => [52, 211, 153],
             ChannelId::Media => [168, 85, 247],
@@ -90,6 +165,11 @@ impl ChannelEqConfig {
     pub fn is_active(&self) -> bool {
         !self.bypass && self.active_preset_name != "Plano"
     }
+
+    pub fn sanitize(&mut self) {
+        self.active_preset_name = presets::sanitize_preset_name(&self.active_preset_name);
+        self.current.sanitize();
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,16 +194,42 @@ impl Default for ChannelState {
     }
 }
 
+impl ChannelState {
+    pub fn sanitize(&mut self) {
+        self.volume = sanitize_f32(self.volume, 0.0, 1.0, 1.0);
+        self.eq.sanitize();
+    }
+}
+
+/// Parámetros DSP escalares del micrófono (`Copy`, sin asignaciones en heap para uso en hilo RT).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MicDspParams {
+    pub rnnoise_enabled: bool,
+    pub hpf_enabled: bool,
+    pub gate_enabled: bool,
+    pub gate_threshold_db: f32,
+    pub gate_attack_ms: f32,
+    pub gate_release_ms: f32,
+    pub compressor_enabled: bool,
+    pub compressor_amount: f32,
+    pub input_gain_db: f32,
+    pub limiter_enabled: bool,
+    pub apply_eq_to_mic: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MicConfig {
     pub input_device: Option<String>,
     pub output_device: Option<String>,
     pub rnnoise_enabled: bool,
+    pub hpf_enabled: bool,
     pub gate_enabled: bool,
     pub gate_threshold_db: f32,
     pub gate_attack_ms: f32,
     pub gate_release_ms: f32,
+    pub compressor_enabled: bool,
+    pub compressor_amount: f32,
     pub input_gain_db: f32,
     pub limiter_enabled: bool,
     pub sidetone_enabled: bool,
@@ -136,15 +242,44 @@ impl Default for MicConfig {
             input_device: None,
             output_device: None,
             rnnoise_enabled: true,
+            hpf_enabled: true,
             gate_enabled: true,
             gate_threshold_db: -42.0,
             gate_attack_ms: 5.0,
             gate_release_ms: 120.0,
+            compressor_enabled: true,
+            compressor_amount: 0.45,
             input_gain_db: 0.0,
             limiter_enabled: true,
             sidetone_enabled: false,
             apply_eq_to_mic: false,
         }
+    }
+}
+
+impl MicConfig {
+    pub fn to_dsp_params(&self) -> MicDspParams {
+        MicDspParams {
+            rnnoise_enabled: self.rnnoise_enabled,
+            hpf_enabled: self.hpf_enabled,
+            gate_enabled: self.gate_enabled,
+            gate_threshold_db: sanitize_f32(self.gate_threshold_db, -80.0, -5.0, -42.0),
+            gate_attack_ms: sanitize_f32(self.gate_attack_ms, 0.5, 200.0, 5.0),
+            gate_release_ms: sanitize_f32(self.gate_release_ms, 5.0, 1000.0, 120.0),
+            compressor_enabled: self.compressor_enabled,
+            compressor_amount: sanitize_f32(self.compressor_amount, 0.0, 1.0, 0.45),
+            input_gain_db: sanitize_f32(self.input_gain_db, -18.0, 24.0, 0.0),
+            limiter_enabled: self.limiter_enabled,
+            apply_eq_to_mic: self.apply_eq_to_mic,
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.gate_threshold_db = sanitize_f32(self.gate_threshold_db, -80.0, -5.0, -42.0);
+        self.gate_attack_ms = sanitize_f32(self.gate_attack_ms, 0.5, 200.0, 5.0);
+        self.gate_release_ms = sanitize_f32(self.gate_release_ms, 5.0, 1000.0, 120.0);
+        self.compressor_amount = sanitize_f32(self.compressor_amount, 0.0, 1.0, 0.45);
+        self.input_gain_db = sanitize_f32(self.input_gain_db, -18.0, 24.0, 0.0);
     }
 }
 
@@ -179,6 +314,8 @@ impl Default for EqConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub theme: ThemeId,
+    pub compact_mode: bool,
     pub channels: BTreeMap<ChannelId, ChannelState>,
     /// -1.0 = 100% Game / 0% Chat, 0.0 = balanceado, +1.0 = 0% Game / 100% Chat
     pub chat_mix: f32,
@@ -188,6 +325,7 @@ pub struct AppConfig {
     pub mic: MicConfig,
     pub minimize_to_tray_on_close: bool,
     pub global_mic_mute_hotkey: String,
+    pub hotkeys: HotkeyConfig,
 }
 
 impl Default for AppConfig {
@@ -208,6 +346,8 @@ impl Default for AppConfig {
         app_assignments.insert("vlc.exe".to_string(), ChannelId::Media);
 
         Self {
+            theme: ThemeId::ObsidianStudio,
+            compact_mode: false,
             channels,
             chat_mix: 0.0,
             app_assignments,
@@ -215,8 +355,61 @@ impl Default for AppConfig {
             mic: MicConfig::default(),
             minimize_to_tray_on_close: true,
             global_mic_mute_hotkey: "Ctrl+Shift+M".to_string(),
+            hotkeys: HotkeyConfig::default(),
         }
     }
+}
+
+/// Lee un archivo de texto con límite máximo de bytes para evitar OOM por archivos corruptos.
+fn read_bounded_to_string(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > max_bytes {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+/// Escritura atómica (archivo temporal en el mismo directorio + rename + permisos 0600 en Unix).
+pub fn write_atomic_secure(path: &Path, contents: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("No se pudo crear directorio {}: {e}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("galla"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    fs::write(&tmp_path, contents)
+        .map_err(|e| format!("Error escribiendo temporal {}: {e}", tmp_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        // Fallback seguro en Windows si el archivo destino está bloqueado brevemente
+        let write_res = fs::write(path, contents);
+        let _ = fs::remove_file(&tmp_path);
+        return write_res.map_err(|we| {
+            format!(
+                "Error guardando {} (rename: {e}, fallback: {we})",
+                path.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+fn default_channel_fallback() -> &'static ChannelState {
+    static FALLBACK: OnceLock<ChannelState> = OnceLock::new();
+    FALLBACK.get_or_init(ChannelState::default)
 }
 
 impl AppConfig {
@@ -236,36 +429,49 @@ impl AppConfig {
         Self::config_dir().join("presets.json")
     }
 
+    pub fn sanitize(&mut self) {
+        self.chat_mix = sanitize_f32(self.chat_mix, -1.0, 1.0, 0.0);
+        for ch in ChannelId::ALL {
+            self.channels.entry(ch).or_default().sanitize();
+        }
+        self.mic.sanitize();
+        self.eq.current.sanitize();
+        if self.hotkeys.mic_mute.trim().is_empty() && !self.global_mic_mute_hotkey.trim().is_empty()
+        {
+            self.hotkeys.mic_mute = self.global_mic_mute_hotkey.clone();
+        }
+        self.global_mic_mute_hotkey = self.hotkeys.mic_mute.clone();
+    }
+
     pub fn load() -> Self {
         let path = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
+        if let Some(raw) = read_bounded_to_string(&path, MAX_CONFIG_FILE_BYTES) {
             if let Ok(mut cfg) = serde_json::from_str::<Self>(&raw) {
-                for ch in ChannelId::ALL {
-                    cfg.channels.entry(ch).or_default();
-                }
+                cfg.sanitize();
                 return cfg;
             }
         }
-        let cfg = Self::default();
+        let mut cfg = Self::default();
+        cfg.sanitize();
         let _ = cfg.save();
         cfg
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("No se pudo crear directorio config: {e}"))?;
-        let json = serde_json::to_string_pretty(self)
+        let mut clean = self.clone();
+        clean.sanitize();
+        let json = serde_json::to_string_pretty(&clean)
             .map_err(|e| format!("Error serializando config.json: {e}"))?;
-        fs::write(Self::config_path(), json)
-            .map_err(|e| format!("Error escribiendo config.json: {e}"))
+        write_atomic_secure(&Self::config_path(), &json)
     }
 
     pub fn load_custom_presets() -> Vec<EqPreset> {
         let path = Self::presets_path();
-        if let Ok(raw) = fs::read_to_string(&path) {
+        if let Some(raw) = read_bounded_to_string(&path, MAX_CONFIG_FILE_BYTES) {
             if let Ok(mut list) = serde_json::from_str::<Vec<EqPreset>>(&raw) {
                 for p in &mut list {
                     p.builtin = false;
+                    p.sanitize();
                 }
                 return list;
             }
@@ -274,17 +480,24 @@ impl AppConfig {
     }
 
     pub fn save_custom_presets(presets: &[EqPreset]) -> Result<(), String> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("No se pudo crear directorio presets: {e}"))?;
-        let custom_only: Vec<&EqPreset> = presets.iter().filter(|p| !p.builtin).collect();
+        let custom_only: Vec<EqPreset> = presets
+            .iter()
+            .filter(|p| !p.builtin)
+            .cloned()
+            .map(|mut p| {
+                p.sanitize();
+                p
+            })
+            .collect();
         let json = serde_json::to_string_pretty(&custom_only)
             .map_err(|e| format!("Error serializando presets.json: {e}"))?;
-        fs::write(Self::presets_path(), json)
-            .map_err(|e| format!("Error escribiendo presets.json: {e}"))
+        write_atomic_secure(&Self::presets_path(), &json)
     }
 
     pub fn channel(&self, ch: ChannelId) -> &ChannelState {
-        &self.channels[&ch]
+        self.channels
+            .get(&ch)
+            .unwrap_or_else(|| default_channel_fallback())
     }
 
     pub fn channel_mut(&mut self, ch: ChannelId) -> &mut ChannelState {
@@ -307,7 +520,7 @@ impl AppConfig {
         } else {
             ch
         };
-        &self.channels[&target].eq
+        &self.channel(target).eq
     }
 
     /// Busca la pista asignada para `exe_name`, tolerando variantes con y sin `.exe`.
@@ -362,20 +575,8 @@ impl AppConfig {
         let master = self.channel(ChannelId::Master);
         let state = self.channel(ch);
         let chatmix_factor = match ch {
-            ChannelId::Game => {
-                if self.chat_mix > 0.0 {
-                    (1.0 - self.chat_mix).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                }
-            }
-            ChannelId::Chat => {
-                if self.chat_mix < 0.0 {
-                    (1.0 + self.chat_mix).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                }
-            }
+            ChannelId::Game if self.chat_mix > 0.0 => (1.0 - self.chat_mix).clamp(0.0, 1.0),
+            ChannelId::Chat if self.chat_mix < 0.0 => (1.0 + self.chat_mix).clamp(0.0, 1.0),
             _ => 1.0,
         };
         let gain = (state.volume * chatmix_factor).clamp(0.0, 1.0);
@@ -390,8 +591,10 @@ mod tests {
 
     #[test]
     fn chatmix_balances_game_and_chat() {
-        let mut cfg = AppConfig::default();
-        cfg.chat_mix = -0.6;
+        let mut cfg = AppConfig {
+            chat_mix: -0.6,
+            ..Default::default()
+        };
         let (game_vol, _) = cfg.effective_app_gain_and_mute(ChannelId::Game);
         let (chat_vol, _) = cfg.effective_app_gain_and_mute(ChannelId::Chat);
         assert!((game_vol - 1.0).abs() < 1e-5);
@@ -406,17 +609,40 @@ mod tests {
 
     #[test]
     fn config_roundtrip_json() {
-        let mut cfg = AppConfig::default();
+        let mut cfg = AppConfig {
+            theme: ThemeId::SonarCyber,
+            compact_mode: true,
+            ..Default::default()
+        };
         cfg.channel_mut(ChannelId::Media).output_device =
             Some("Altavoces (Realtek(R) Audio)".to_string());
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: AppConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.app_assignments.get("discord.exe"), Some(&ChannelId::Chat));
+        assert_eq!(parsed.theme, ThemeId::SonarCyber);
+        assert!(parsed.compact_mode);
+        assert_eq!(
+            parsed.app_assignments.get("discord.exe"),
+            Some(&ChannelId::Chat)
+        );
         assert_eq!(parsed.eq.current.bands.len(), 10);
         assert_eq!(
             parsed.channel(ChannelId::Media).output_device.as_deref(),
             Some("Altavoces (Realtek(R) Audio)")
         );
+    }
+
+    #[test]
+    fn sanitize_repairs_nan_and_missing_channels() {
+        let mut cfg = AppConfig {
+            chat_mix: f32::NAN,
+            ..Default::default()
+        };
+        cfg.channels.clear();
+        cfg.mic.input_gain_db = f32::INFINITY;
+        cfg.sanitize();
+        assert_eq!(cfg.chat_mix, 0.0);
+        assert_eq!(cfg.channels.len(), ChannelId::ALL.len());
+        assert_eq!(cfg.mic.input_gain_db, 0.0);
     }
 
     #[test]
@@ -437,9 +663,15 @@ mod tests {
         cfg.channel_eq_mut(ChannelId::Chat).active_preset_name = "Voz clara".to_string();
         cfg.channel_eq_mut(ChannelId::Chat).bypass = true;
 
-        assert_eq!(cfg.channel_eq(ChannelId::Game).active_preset_name, "FPS / Pasos");
+        assert_eq!(
+            cfg.channel_eq(ChannelId::Game).active_preset_name,
+            "FPS / Pasos"
+        );
         assert!((cfg.channel_eq(ChannelId::Game).current.preamp_db - 3.5).abs() < 1e-5);
-        assert_eq!(cfg.channel_eq(ChannelId::Chat).active_preset_name, "Voz clara");
+        assert_eq!(
+            cfg.channel_eq(ChannelId::Chat).active_preset_name,
+            "Voz clara"
+        );
         assert!(cfg.channel_eq(ChannelId::Chat).bypass);
         assert_eq!(cfg.channel_eq(ChannelId::Media).active_preset_name, "Plano");
         assert_eq!(cfg.channel_eq(ChannelId::Mic).active_preset_name, "Plano");
@@ -449,11 +681,17 @@ mod tests {
     fn app_assignment_handles_exe_suffix_consistently() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.resolve_app_assignment("discord"), Some(ChannelId::Chat));
-        assert_eq!(cfg.resolve_app_assignment("discord.exe"), Some(ChannelId::Chat));
+        assert_eq!(
+            cfg.resolve_app_assignment("discord.exe"),
+            Some(ChannelId::Chat)
+        );
 
         cfg.set_app_assignment("discord", Some(ChannelId::Aux));
         assert_eq!(cfg.resolve_app_assignment("discord"), Some(ChannelId::Aux));
-        assert_eq!(cfg.resolve_app_assignment("discord.exe"), Some(ChannelId::Aux));
+        assert_eq!(
+            cfg.resolve_app_assignment("discord.exe"),
+            Some(ChannelId::Aux)
+        );
 
         cfg.set_app_assignment("discord", None);
         assert_eq!(cfg.resolve_app_assignment("discord"), None);

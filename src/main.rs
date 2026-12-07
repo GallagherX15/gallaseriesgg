@@ -53,7 +53,14 @@ pub fn linux_ipc_socket_path() -> std::path::PathBuf {
     if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR") {
         std::path::PathBuf::from(rt).join("gallaseriesgg.sock")
     } else {
-        std::env::temp_dir().join("gallaseriesgg.sock")
+        // Fallback seguro por usuario en /tmp para evitar colisiones/symlink entre usuarios
+        let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
+        let safe_user: String = user
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(32)
+            .collect();
+        std::env::temp_dir().join(format!("gallaseriesgg-{safe_user}.sock"))
     }
 }
 
@@ -88,8 +95,8 @@ fn main() -> eframe::Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("GallaSeries GG")
-        .with_inner_size([1020.0, 690.0])
-        .with_min_inner_size([840.0, 560.0])
+        .with_inner_size([1060.0, 725.0])
+        .with_min_inner_size([740.0, 450.0])
         .with_visible(!start_minimized)
         .with_icon(IconData {
             rgba,

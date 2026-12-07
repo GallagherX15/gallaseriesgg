@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use crate::audio::engine::SharedAudioParams;
 use crate::config::presets::FilterKind;
-use crate::config::{AppConfig, ChannelEqConfig, ChannelId};
+use crate::config::{write_atomic_secure, AppConfig, ChannelEqConfig, ChannelId};
+use crate::dsp::gate::sanitize_f32;
 
 pub const VIRTUAL_SINK_PREFIX: &str = "gallaseries_";
 
@@ -101,10 +102,22 @@ fn filter_label(kind: FilterKind) -> &'static str {
 
 fn effective_preamp_and_band(eq: &ChannelEqConfig, idx: usize) -> (f32, f32, f32) {
     let b = &eq.current.bands[idx];
-    let freq = b.freq_hz.clamp(10.0, 22000.0);
-    let q = b.q.clamp(0.1, 12.0);
-    let gain = if eq.bypass { 0.0 } else { b.gain_db };
+    let freq = sanitize_f32(b.freq_hz, 20.0, 20_000.0, 1000.0);
+    let q = sanitize_f32(b.q, 0.2, 12.0, 1.41);
+    let gain = if eq.bypass {
+        0.0
+    } else {
+        sanitize_f32(b.gain_db, -15.0, 15.0, 0.0)
+    };
     (freq, q, gain)
+}
+
+fn safe_preamp(eq: &ChannelEqConfig) -> f32 {
+    if eq.bypass {
+        0.0
+    } else {
+        sanitize_f32(eq.current.preamp_db, -15.0, 15.0, 0.0)
+    }
 }
 
 fn build_filter_chain_conf(eqs: &BTreeMap<ChannelId, ChannelEqConfig>) -> String {
@@ -118,7 +131,7 @@ fn build_filter_chain_conf(eqs: &BTreeMap<ChannelId, ChannelEqConfig>) -> String
         let Some(sink_name) = virtual_sink_name(ch) else { continue };
         let Some(out_name) = virtual_playback_node_name(ch) else { continue };
         let eq = eqs.get(&ch).cloned().unwrap_or_default();
-        let preamp_gain = if eq.bypass { 0.0 } else { eq.current.preamp_db };
+        let preamp_gain = safe_preamp(&eq);
 
         out.push_str(&format!(
             "    {{ name = libpipewire-module-filter-chain\n        args = {{\n            node.description = \"GallaSeries {}\"\n            media.name       = \"GallaSeries {}\"\n            filter.graph = {{\n                nodes = [\n                    {{ type = builtin name = preamp label = bq_highshelf control = {{ \"Freq\" = 0.0 \"Q\" = 0.707 \"Gain\" = {:.3} }} }}\n",
@@ -196,7 +209,7 @@ fn find_pipewire_node_ids() -> BTreeMap<ChannelId, u32> {
 }
 
 fn apply_eq_live_pw(node_id: u32, eq: &ChannelEqConfig) -> bool {
-    let preamp_gain = if eq.bypass { 0.0 } else { eq.current.preamp_db };
+    let preamp_gain = safe_preamp(eq);
     let mut params_items = Vec::with_capacity(31);
     params_items.push(format!("\"preamp:Gain\" {preamp_gain:.3}"));
     for idx in 0..10 {
@@ -290,7 +303,7 @@ fn run_pipewire_filter_supervisor(
         let mut applied_eqs = read_all_track_eqs(&params);
         let mut last_epoch = params.params_epoch.load(Ordering::Acquire);
         let conf_txt = build_filter_chain_conf(&applied_eqs);
-        if fs::write(&conf_path, conf_txt).is_err() {
+        if write_atomic_secure(&conf_path, &conf_txt).is_err() {
             thread::sleep(Duration::from_millis(500));
             continue;
         }

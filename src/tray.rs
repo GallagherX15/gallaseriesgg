@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -8,21 +8,34 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::TrayIcon;
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-use crate::config::presets::EqPreset;
+use crate::config::presets::{sanitize_preset_name, EqPreset};
+use crate::config::HotkeyConfig;
 
 #[derive(Debug, Clone)]
 pub enum TrayAction {
     ShowWindow,
     ToggleMicMute,
+    ChatMixStep(f32),
+    CycleEqPreset,
     ToggleAutoStart,
     SelectPreset(String),
     Quit,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyAction {
+    ToggleMicMute,
+    ChatMixGame,
+    ChatMixChat,
+    CycleEqPreset,
+}
+
 pub struct SystemTrayController {
     #[cfg(not(target_os = "linux"))]
     _tray_icon: TrayIcon,
-    _hotkey_manager: Option<GlobalHotKeyManager>,
+    hotkey_manager: Option<GlobalHotKeyManager>,
+    registered_hotkeys: Vec<HotKey>,
+    hotkey_map: Arc<Mutex<HashMap<u32, HotkeyAction>>>,
     #[cfg(not(target_os = "linux"))]
     pub mic_mute_item: CheckMenuItem,
     #[cfg(not(target_os = "linux"))]
@@ -39,6 +52,94 @@ enum TrayUiMsg {
     QuitGtk,
 }
 
+/// Parsea una combinación legible como `"Ctrl+Shift+M"` o `"Ctrl+Alt+Left"` a `HotKey`.
+pub fn parse_hotkey_str(spec: &str) -> Result<HotKey, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Atajo vacío".to_string());
+    }
+    let mut mods = Modifiers::empty();
+    let mut key_code: Option<Code> = None;
+
+    for raw_tok in trimmed.split('+') {
+        let tok = raw_tok.trim().to_ascii_lowercase();
+        match tok.as_str() {
+            "ctrl" | "control" => mods |= Modifiers::CONTROL,
+            "shift" => mods |= Modifiers::SHIFT,
+            "alt" => mods |= Modifiers::ALT,
+            "super" | "win" | "meta" => mods |= Modifiers::SUPER,
+            other => {
+                let parsed = match other {
+                    "a" => Code::KeyA,
+                    "b" => Code::KeyB,
+                    "c" => Code::KeyC,
+                    "d" => Code::KeyD,
+                    "e" => Code::KeyE,
+                    "f" => Code::KeyF,
+                    "g" => Code::KeyG,
+                    "h" => Code::KeyH,
+                    "i" => Code::KeyI,
+                    "j" => Code::KeyJ,
+                    "k" => Code::KeyK,
+                    "l" => Code::KeyL,
+                    "m" => Code::KeyM,
+                    "n" => Code::KeyN,
+                    "o" => Code::KeyO,
+                    "p" => Code::KeyP,
+                    "q" => Code::KeyQ,
+                    "r" => Code::KeyR,
+                    "s" => Code::KeyS,
+                    "t" => Code::KeyT,
+                    "u" => Code::KeyU,
+                    "v" => Code::KeyV,
+                    "w" => Code::KeyW,
+                    "x" => Code::KeyX,
+                    "y" => Code::KeyY,
+                    "z" => Code::KeyZ,
+                    "0" => Code::Digit0,
+                    "1" => Code::Digit1,
+                    "2" => Code::Digit2,
+                    "3" => Code::Digit3,
+                    "4" => Code::Digit4,
+                    "5" => Code::Digit5,
+                    "6" => Code::Digit6,
+                    "7" => Code::Digit7,
+                    "8" => Code::Digit8,
+                    "9" => Code::Digit9,
+                    "f1" => Code::F1,
+                    "f2" => Code::F2,
+                    "f3" => Code::F3,
+                    "f4" => Code::F4,
+                    "f5" => Code::F5,
+                    "f6" => Code::F6,
+                    "f7" => Code::F7,
+                    "f8" => Code::F8,
+                    "f9" => Code::F9,
+                    "f10" => Code::F10,
+                    "f11" => Code::F11,
+                    "f12" => Code::F12,
+                    "left" | "arrowleft" => Code::ArrowLeft,
+                    "right" | "arrowright" => Code::ArrowRight,
+                    "up" | "arrowup" => Code::ArrowUp,
+                    "down" | "arrowdown" => Code::ArrowDown,
+                    "space" => Code::Space,
+                    "pause" => Code::Pause,
+                    "home" => Code::Home,
+                    "end" => Code::End,
+                    "pageup" => Code::PageUp,
+                    "pagedown" => Code::PageDown,
+                    _ => return Err(format!("Tecla desconocida: '{raw_tok}'")),
+                };
+                key_code = Some(parsed);
+            }
+        }
+    }
+
+    let code = key_code.ok_or_else(|| format!("Falta tecla principal en '{spec}'"))?;
+    let mods_opt = if mods.is_empty() { None } else { Some(mods) };
+    Ok(HotKey::new(mods_opt, code))
+}
+
 /// Genera un ícono RGBA nítido (32x32) con estética oscura + onda acústica naranja/azul.
 pub fn generate_app_icon_rgba() -> (Vec<u8>, u32, u32) {
     let size = 32_u32;
@@ -52,14 +153,12 @@ pub fn generate_app_icon_rgba() -> (Vec<u8>, u32, u32) {
             let dist = (fx * fx + fy * fy).sqrt();
 
             if dist <= 15.0 {
-                // Fondo circular oscuro con borde sutil
                 let (mut r, mut g, mut b) = if dist > 13.6 {
-                    (255_u8, 110_u8, 64_u8) // anillo naranja Sonar
+                    (255_u8, 107_u8, 61_u8) // anillo naranja Studio
                 } else {
-                    (18_u8, 22_u8, 30_u8)
+                    (13_u8, 17_u8, 25_u8)
                 };
 
-                // Barras de ecualizador estilizadas en el centro
                 let bar_height = match x {
                     8..=10 => 5.0,
                     12..=14 => 9.5,
@@ -71,11 +170,11 @@ pub fn generate_app_icon_rgba() -> (Vec<u8>, u32, u32) {
                     if x < 15 {
                         r = 56;
                         g = 189;
-                        b = 248; // azul cian
+                        b = 248;
                     } else {
                         r = 255;
-                        g = 110;
-                        b = 64; // naranja
+                        g = 107;
+                        b = 61;
                     }
                 }
 
@@ -95,7 +194,7 @@ pub fn generate_app_icon_rgba() -> (Vec<u8>, u32, u32) {
     (rgba, size, size)
 }
 
-/// Escribe `icon.ico` en `%APPDATA%\gallaseriesgg\icon.ico` si no existe.
+/// Escribe `icon.ico` en el directorio de configuración si no existe.
 pub fn ensure_ico_asset() -> std::path::PathBuf {
     let dir = crate::config::AppConfig::config_dir();
     let path = dir.join("icon.ico");
@@ -106,35 +205,30 @@ pub fn ensure_ico_asset() -> std::path::PathBuf {
         return path;
     }
     let (rgba, w, h) = generate_app_icon_rgba();
-    // ICO header (6 bytes) + ICONDIRENTRY (16 bytes) + BITMAPINFOHEADER (40 bytes) + XOR BGRA + AND mask
     let mut ico = Vec::with_capacity(6 + 16 + 40 + (w * h * 4) as usize + (w * h / 8) as usize);
-    // ICONDIR
-    ico.extend_from_slice(&0_u16.to_le_bytes()); // reserved
-    ico.extend_from_slice(&1_u16.to_le_bytes()); // type = 1 (ICO)
-    ico.extend_from_slice(&1_u16.to_le_bytes()); // count = 1
-    // ICONDIRENTRY
+    ico.extend_from_slice(&0_u16.to_le_bytes());
+    ico.extend_from_slice(&1_u16.to_le_bytes());
+    ico.extend_from_slice(&1_u16.to_le_bytes());
     ico.push(w as u8);
     ico.push(h as u8);
-    ico.push(0); // colors
-    ico.push(0); // reserved
-    ico.extend_from_slice(&1_u16.to_le_bytes()); // planes
-    ico.extend_from_slice(&32_u16.to_le_bytes()); // bpp
+    ico.push(0);
+    ico.push(0);
+    ico.extend_from_slice(&1_u16.to_le_bytes());
+    ico.extend_from_slice(&32_u16.to_le_bytes());
     let bmp_size = 40 + w * h * 4 + (w * h / 8);
     ico.extend_from_slice(&bmp_size.to_le_bytes());
-    ico.extend_from_slice(&22_u32.to_le_bytes()); // offset = 6 + 16
-    // BITMAPINFOHEADER
+    ico.extend_from_slice(&22_u32.to_le_bytes());
     ico.extend_from_slice(&40_u32.to_le_bytes());
     ico.extend_from_slice(&(w as i32).to_le_bytes());
-    ico.extend_from_slice(&((h * 2) as i32).to_le_bytes()); // height * 2 for XOR+AND
-    ico.extend_from_slice(&1_u16.to_le_bytes()); // planes
-    ico.extend_from_slice(&32_u16.to_le_bytes()); // bpp
-    ico.extend_from_slice(&0_u32.to_le_bytes()); // BI_RGB
+    ico.extend_from_slice(&((h * 2) as i32).to_le_bytes());
+    ico.extend_from_slice(&1_u16.to_le_bytes());
+    ico.extend_from_slice(&32_u16.to_le_bytes());
+    ico.extend_from_slice(&0_u32.to_le_bytes());
     ico.extend_from_slice(&(w * h * 4).to_le_bytes());
     ico.extend_from_slice(&0_i32.to_le_bytes());
     ico.extend_from_slice(&0_i32.to_le_bytes());
     ico.extend_from_slice(&0_u32.to_le_bytes());
     ico.extend_from_slice(&0_u32.to_le_bytes());
-    // Pixel data bottom-up BGRA
     for y in (0..h).rev() {
         for x in 0..w {
             let idx = ((y * w + x) * 4) as usize;
@@ -144,7 +238,6 @@ pub fn ensure_ico_asset() -> std::path::PathBuf {
             ico.push(rgba[idx + 3]);
         }
     }
-    // AND mask (all 0s since alpha channel handles transparency)
     ico.resize(ico.len() + ((w * h) / 8) as usize, 0);
     let _ = std::fs::write(&path, ico);
     path
@@ -156,10 +249,12 @@ impl SystemTrayController {
         mic_muted: bool,
         autostart_enabled: bool,
         presets: &[EqPreset],
+        hotkeys: &HotkeyConfig,
     ) -> Result<Self, String> {
         let actions: Arc<Mutex<VecDeque<TrayAction>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let hotkey_map: Arc<Mutex<HashMap<u32, HotkeyAction>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
-        // Atajo global Ctrl+Shift+M para silenciar/activar micrófono al instante.
         // En Wayland puro, global-hotkey usa X11 sin XInitThreads y puede bloquear/fallar.
         let use_x11_hotkey = if cfg!(target_os = "linux") {
             std::env::var_os("WAYLAND_DISPLAY").is_none()
@@ -171,11 +266,6 @@ impl SystemTrayController {
         } else {
             None
         };
-        let mic_hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
-        let mic_hotkey_id = mic_hotkey.id();
-        if let Some(ref mgr) = hotkey_manager {
-            let _ = mgr.register(mic_hotkey);
-        }
 
         // Handler inmediato de menú contextual de bandeja
         {
@@ -193,10 +283,9 @@ impl SystemTrayController {
                 } else if id == "quit_app" {
                     wake_window(&ctx);
                     Some(TrayAction::Quit)
-                } else if let Some(name) = id.strip_prefix("preset:") {
-                    Some(TrayAction::SelectPreset(name.to_string()))
                 } else {
-                    None
+                    id.strip_prefix("preset:")
+                        .map(|name| TrayAction::SelectPreset(name.to_string()))
                 };
                 if let Some(a) = act {
                     if let Ok(mut buf) = q.lock() {
@@ -231,14 +320,25 @@ impl SystemTrayController {
             }));
         }
 
-        // Handler de atajo global
+        // Handler unificado de atajos globales dinámicos
         if hotkey_manager.is_some() {
             let q = Arc::clone(&actions);
+            let hmap = Arc::clone(&hotkey_map);
             let ctx = egui_ctx;
             GlobalHotKeyEvent::set_event_handler(Some(move |ev: GlobalHotKeyEvent| {
-                if ev.id == mic_hotkey_id && ev.state == HotKeyState::Pressed {
+                if ev.state != HotKeyState::Pressed {
+                    return;
+                }
+                let action_opt = hmap.lock().ok().and_then(|m| m.get(&ev.id).copied());
+                if let Some(hact) = action_opt {
+                    let tray_act = match hact {
+                        HotkeyAction::ToggleMicMute => TrayAction::ToggleMicMute,
+                        HotkeyAction::ChatMixGame => TrayAction::ChatMixStep(-0.10),
+                        HotkeyAction::ChatMixChat => TrayAction::ChatMixStep(0.10),
+                        HotkeyAction::CycleEqPreset => TrayAction::CycleEqPreset,
+                    };
                     if let Ok(mut buf) = q.lock() {
-                        buf.push_back(TrayAction::ToggleMicMute);
+                        buf.push_back(tray_act);
                     }
                     ctx.request_repaint();
                 }
@@ -246,9 +346,9 @@ impl SystemTrayController {
         }
 
         #[cfg(not(target_os = "linux"))]
-        {
+        let mut controller = {
             let (menu, mic_mute_item, autostart_item) =
-                build_tray_menu(mic_muted, autostart_enabled, presets);
+                build_tray_menu(mic_muted, autostart_enabled, presets, &hotkeys.mic_mute);
             let (rgba, w, h) = generate_app_icon_rgba();
             let icon =
                 Icon::from_rgba(rgba, w, h).map_err(|e| format!("Icono tray inválido: {e}"))?;
@@ -261,19 +361,22 @@ impl SystemTrayController {
                 .build()
                 .map_err(|e| format!("Error creando tray icon: {e}"))?;
 
-            Ok(Self {
+            Self {
                 _tray_icon: tray_icon,
-                _hotkey_manager: hotkey_manager,
+                hotkey_manager,
+                registered_hotkeys: Vec::new(),
+                hotkey_map,
                 mic_mute_item,
                 autostart_item,
                 actions,
-            })
-        }
+            }
+        };
 
         #[cfg(target_os = "linux")]
-        {
+        let mut controller = {
             let (ui_tx, ui_rx) = std::sync::mpsc::channel::<TrayUiMsg>();
             let presets_owned = presets.to_vec();
+            let mic_hk_label = hotkeys.mic_mute.clone();
             std::thread::Builder::new()
                 .name("galla-gtk-tray".to_string())
                 .spawn(move || {
@@ -281,7 +384,7 @@ impl SystemTrayController {
                         return;
                     }
                     let (menu, mic_mute_item, autostart_item) =
-                        build_tray_menu(mic_muted, autostart_enabled, &presets_owned);
+                        build_tray_menu(mic_muted, autostart_enabled, &presets_owned, &mic_hk_label);
                     let (rgba, w, h) = generate_app_icon_rgba();
                     let Ok(icon) = Icon::from_rgba(rgba, w, h) else {
                         return;
@@ -316,11 +419,73 @@ impl SystemTrayController {
                 })
                 .map_err(|e| format!("Error iniciando hilo GTK tray: {e}"))?;
 
-            Ok(Self {
-                _hotkey_manager: hotkey_manager,
+            Self {
+                hotkey_manager,
+                registered_hotkeys: Vec::new(),
+                hotkey_map,
                 ui_tx,
                 actions,
-            })
+            }
+        };
+
+        let _ = controller.reload_hotkeys(hotkeys);
+        Ok(controller)
+    }
+
+    pub fn hotkeys_available(&self) -> bool {
+        self.hotkey_manager.is_some()
+    }
+
+    /// Re-registra todos los atajos globales configurados por el usuario en tiempo real.
+    pub fn reload_hotkeys(&mut self, cfg: &HotkeyConfig) -> Result<usize, String> {
+        let Some(ref mgr) = self.hotkey_manager else {
+            return Err(
+                "Atajos globales X11/Win32 no disponibles en sesión Wayland pura".to_string(),
+            );
+        };
+
+        for old in self.registered_hotkeys.drain(..) {
+            let _ = mgr.unregister(old);
+        }
+
+        let mut new_map = HashMap::new();
+        let mut errors = Vec::new();
+        let pairs = [
+            (&cfg.mic_mute, HotkeyAction::ToggleMicMute, "Mute Mic"),
+            (&cfg.chatmix_game, HotkeyAction::ChatMixGame, "ChatMix Game"),
+            (&cfg.chatmix_chat, HotkeyAction::ChatMixChat, "ChatMix Chat"),
+            (
+                &cfg.cycle_eq_preset,
+                HotkeyAction::CycleEqPreset,
+                "Cambiar EQ",
+            ),
+        ];
+
+        for (spec, action, label) in pairs {
+            if spec.trim().is_empty() {
+                continue;
+            }
+            match parse_hotkey_str(spec) {
+                Ok(hk) => match mgr.register(hk) {
+                    Ok(()) => {
+                        new_map.insert(hk.id(), action);
+                        self.registered_hotkeys.push(hk);
+                    }
+                    Err(e) => errors.push(format!("{label} ({spec}): {e}")),
+                },
+                Err(e) => errors.push(format!("{label}: {e}")),
+            }
+        }
+
+        let count = new_map.len();
+        if let Ok(mut guard) = self.hotkey_map.lock() {
+            *guard = new_map;
+        }
+
+        if errors.is_empty() {
+            Ok(count)
+        } else {
+            Err(errors.join(" | "))
         }
     }
 
@@ -360,12 +525,18 @@ fn build_tray_menu(
     mic_muted: bool,
     autostart_enabled: bool,
     presets: &[EqPreset],
+    mic_hotkey_label: &str,
 ) -> (Menu, CheckMenuItem, CheckMenuItem) {
     let menu = Menu::new();
     let show_item = MenuItem::with_id("show_window", "Abrir GallaSeries GG", true, None);
+    let hk_suffix = if mic_hotkey_label.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", mic_hotkey_label.trim())
+    };
     let mic_mute_item = CheckMenuItem::with_id(
         "toggle_mic_mute",
-        "Silenciar micrófono (Ctrl+Shift+M)",
+        format!("Silenciar micrófono{hk_suffix}"),
         true,
         mic_muted,
         None,
@@ -385,8 +556,9 @@ fn build_tray_menu(
 
     let presets_submenu = Submenu::new("Perfil de Ecualizador", true);
     for p in presets {
-        let id = format!("preset:{}", p.name);
-        let item = MenuItem::with_id(id, &p.name, true, None);
+        let safe_name = sanitize_preset_name(&p.name);
+        let id = format!("preset:{safe_name}");
+        let item = MenuItem::with_id(id, &safe_name, true, None);
         let _ = presets_submenu.append(&item);
     }
 
@@ -408,4 +580,18 @@ fn wake_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     ctx.request_repaint();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_parser_accepts_valid_combos_and_rejects_invalid() {
+        assert!(parse_hotkey_str("Ctrl+Shift+M").is_ok());
+        assert!(parse_hotkey_str("Ctrl+Alt+Left").is_ok());
+        assert!(parse_hotkey_str("F9").is_ok());
+        assert!(parse_hotkey_str("").is_err());
+        assert!(parse_hotkey_str("Ctrl+UnknownKey").is_err());
+    }
 }
