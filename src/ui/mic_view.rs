@@ -44,12 +44,13 @@ pub fn render_mic_tab(
                     theme.accent_red
                 };
                 let out_tag = if telemetry.mic_output_active {
-                    " • Salida limpia ACTIVA"
+                    " | Salida limpia ACTIVA"
                 } else {
                     ""
                 };
+                crate::ui::widgets::draw_status_dot(ui, status_col, 3.5);
                 ui.label(
-                    RichText::new(format!("● {}{out_tag}", telemetry.mic_status))
+                    RichText::new(format!("{}{out_tag}", telemetry.mic_status))
                         .size(11.0)
                         .color(status_col),
                 );
@@ -61,37 +62,37 @@ pub fn render_mic_tab(
             ui.spacing_mut().item_spacing.x = 5.0;
 
             dsp_chain_pill(ui, "MIC", !cfg.channel(ChannelId::Mic).muted, mic_accent, theme, true);
-            ui.label(RichText::new("→").color(theme.text_muted));
+            ui.label(RichText::new(">").strong().color(theme.text_muted));
 
             if dsp_chain_pill(ui, "80Hz HPF", cfg.mic.hpf_enabled, theme.channel_color(ChannelId::Game), theme, false).clicked() {
                 cfg.mic.hpf_enabled = !cfg.mic.hpf_enabled;
                 action.config_changed = true;
             }
-            ui.label(RichText::new("→").color(theme.text_muted));
+            ui.label(RichText::new(">").strong().color(theme.text_muted));
 
             if dsp_chain_pill(ui, "RNNoise IA", cfg.mic.rnnoise_enabled, theme.accent_primary, theme, false).clicked() {
                 cfg.mic.rnnoise_enabled = !cfg.mic.rnnoise_enabled;
                 action.config_changed = true;
             }
-            ui.label(RichText::new("→").color(theme.text_muted));
+            ui.label(RichText::new(">").strong().color(theme.text_muted));
 
             if dsp_chain_pill(ui, "Noise Gate", cfg.mic.gate_enabled, theme.accent_amber, theme, false).clicked() {
                 cfg.mic.gate_enabled = !cfg.mic.gate_enabled;
                 action.config_changed = true;
             }
-            ui.label(RichText::new("→").color(theme.text_muted));
+            ui.label(RichText::new(">").strong().color(theme.text_muted));
 
             if dsp_chain_pill(ui, "Compresor", cfg.mic.compressor_enabled, theme.channel_color(ChannelId::Media), theme, false).clicked() {
                 cfg.mic.compressor_enabled = !cfg.mic.compressor_enabled;
                 action.config_changed = true;
             }
-            ui.label(RichText::new("→").color(theme.text_muted));
+            ui.label(RichText::new(">").strong().color(theme.text_muted));
 
             if dsp_chain_pill(ui, "EQ 10B", cfg.mic.apply_eq_to_mic, theme.channel_color(ChannelId::Chat), theme, false).clicked() {
                 cfg.mic.apply_eq_to_mic = !cfg.mic.apply_eq_to_mic;
                 action.config_changed = true;
             }
-            ui.label(RichText::new("→").color(theme.text_muted));
+            ui.label(RichText::new(">").strong().color(theme.text_muted));
 
             if dsp_chain_pill(ui, "Limitador", cfg.mic.limiter_enabled, theme.accent_green, theme, false).clicked() {
                 cfg.mic.limiter_enabled = !cfg.mic.limiter_enabled;
@@ -232,11 +233,12 @@ pub fn render_mic_tab(
                 let (gate_txt, gate_col) = if !cfg.mic.gate_enabled {
                     ("GATE: OFF", theme.text_muted)
                 } else if telemetry.mic_gate_open {
-                    ("● GATE ABIERTA", theme.accent_green)
+                    ("GATE ABIERTA", theme.accent_green)
                 } else {
-                    ("○ GATE CERRADA", theme.text_muted)
+                    ("GATE CERRADA", theme.text_muted)
                 };
                 ui.label(RichText::new(gate_txt).strong().size(11.5).color(gate_col));
+                crate::ui::widgets::draw_status_dot(ui, gate_col, 3.5);
             });
         });
 
@@ -551,9 +553,9 @@ fn dsp_chain_pill(
     } else {
         theme.text_muted
     };
-    let dot = if active { "● " } else { "○ " };
+    let tag = if active { "ON  " } else { "OFF " };
     let btn = egui::Button::new(
-        RichText::new(format!("{dot}{label}"))
+        RichText::new(format!("{tag}{label}"))
             .strong()
             .size(11.0)
             .color(text_col),

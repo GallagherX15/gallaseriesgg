@@ -1,15 +1,34 @@
-# GallaSeries GG
+<p align="center">
+  <img src="assets/social-preview.png" alt="GallaSeries GG Banner" width="100%" />
+</p>
 
-[![Release](https://img.shields.io/github/v/release/GallagherX15/gallaseriesgg?style=flat-square&color=ff6b3d)](https://github.com/GallagherX15/gallaseriesgg/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg?style=flat-square)](LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/GallagherX15/gallaseriesgg/ci.yml?label=CI&style=flat-square)](https://github.com/GallagherX15/gallaseriesgg/actions/workflows/ci.yml)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-38bdf8.svg?style=flat-square)](#descarga-e-instalaci%C3%B3n)
+<h1 align="center">GallaSeries GG</h1>
+
+<p align="center">
+  <a href="https://github.com/GallagherX15/gallaseriesgg/releases/latest"><img src="https://img.shields.io/github/v/release/GallagherX15/gallaseriesgg?style=flat-square&color=ff6b3d" alt="Release" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-34d399.svg?style=flat-square" alt="License: MIT" /></a>
+  <a href="https://github.com/GallagherX15/gallaseriesgg/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/GallagherX15/gallaseriesgg/ci.yml?label=CI&style=flat-square" alt="CI" /></a>
+  <a href="#descarga-e-instalaci%C3%B3n"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-38bdf8.svg?style=flat-square" alt="Platform" /></a>
+</p>
 
 Alternativa **nativa, abierta y ultraligera en Rust** a **SteelSeries GG Sonar** para **Windows 10/11** y **Linux (PipeWire / PulseAudio)**.
 
 - **~15–25 MB de RAM** en reposo (frente a ~1.4 GB de suites Electron/WebView).
 - **Cero telemetría, cero cuentas obligatorias, cero bloatware.**
 - **Motor DSP en tiempo real** (*zero-alloc* en hilo de audio) + interfaz GPU nativa (`egui` / `eframe`) con animaciones adaptativas a **60 FPS**.
+
+---
+
+## Capturas de pantalla
+
+### Mezclador + ChatMix + Drag & Drop (`Obsidian Studio`)
+![Mezclador GallaSeries GG](assets/screenshots/mixer.png)
+
+### Ecualizador Paramétrico 10 Bandas X/Y + Q (`Sonar Cyber`)
+![Ecualizador 10 Bandas GallaSeries GG](assets/screenshots/equalizer.png)
+
+### Estudio de Micrófono + IA RNNoise + Compresor (`Nordic Console`)
+![Estudio de Micrófono GallaSeries GG](assets/screenshots/mic-studio.png)
 
 ---
 

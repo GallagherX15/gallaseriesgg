@@ -126,7 +126,7 @@ pub fn render_eq_tab(
                 let is_sel = selected_ch == ch;
                 let is_active = cfg.channel_eq(ch).is_active();
                 let label_txt = if is_active {
-                    format!("● {}", ch.short_label())
+                    format!("* {}", ch.short_label())
                 } else {
                     ch.short_label().to_string()
                 };
@@ -228,7 +228,7 @@ pub fn render_eq_tab(
                 if ui
                     .add(
                         egui::Button::new(
-                            RichText::new("Copiar → B")
+                            RichText::new("Copiar a B")
                                 .size(11.0)
                                 .color(theme.text_muted),
                         )
@@ -614,9 +614,9 @@ pub fn render_eq_tab(
     theme.card_frame(9.0, None).show(ui, |ui| {
         ui.horizontal(|ui| {
             let toggle_txt = if view_state.show_dsp_routing {
-                "▼ Audición en vivo y Ruteo DSP (Tono de prueba / Cable Virtual)"
+                "- Audición en vivo y Ruteo DSP (Tono de prueba / Cable Virtual)"
             } else {
-                "▶ Audición en vivo y Ruteo DSP (Tono de prueba / Cable Virtual)"
+                "+ Audición en vivo y Ruteo DSP (Tono de prueba / Cable Virtual)"
             };
             if ui
                 .button(RichText::new(toggle_txt).strong().size(12.0))

@@ -221,6 +221,7 @@ pub struct GallaSeriesApp {
     device_refreshing: Arc<AtomicBool>,
     last_device_refresh: Instant,
     external_show_flag: Arc<AtomicBool>,
+    external_cmd_rx: mpsc::Receiver<String>,
     wake_running: Arc<AtomicBool>,
     // Nuevo estado v2.0: animaciones adaptativas 60 FPS, caché EQ y modal de atajos
     anim: UiAnimState,
@@ -238,6 +239,7 @@ pub struct GallaSeriesApp {
 fn spawn_external_wake_listener(
     ctx: egui::Context,
     show_flag: Arc<AtomicBool>,
+    _cmd_tx: mpsc::Sender<String>,
     running: Arc<AtomicBool>,
 ) {
     std::thread::Builder::new()
@@ -273,8 +275,10 @@ fn spawn_external_wake_listener(
 fn spawn_external_wake_listener(
     ctx: egui::Context,
     show_flag: Arc<AtomicBool>,
+    cmd_tx: mpsc::Sender<String>,
     running: Arc<AtomicBool>,
 ) {
+    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
 
@@ -291,7 +295,15 @@ fn spawn_external_wake_listener(
         .spawn(move || {
             while running.load(Ordering::Acquire) {
                 match listener.accept() {
-                    Ok((_stream, _)) => {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+                        let mut buf = [0_u8; 128];
+                        if let Ok(n) = stream.read(&mut buf) {
+                            let cmd = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                            if !cmd.is_empty() && cmd != "SHOW" {
+                                let _ = cmd_tx.send(cmd);
+                            }
+                        }
                         restore_hyprland_window_if_needed();
                         show_flag.store(true, Ordering::Release);
                         ctx.request_repaint();
@@ -311,6 +323,7 @@ fn spawn_external_wake_listener(
 fn spawn_external_wake_listener(
     _ctx: egui::Context,
     _show_flag: Arc<AtomicBool>,
+    _cmd_tx: mpsc::Sender<String>,
     _running: Arc<AtomicBool>,
 ) {
 }
@@ -344,10 +357,12 @@ impl GallaSeriesApp {
         let master = cfg.channel(ChannelId::Master);
         let last_known_hw_master = (master.volume, master.muted);
         let external_show_flag = Arc::new(AtomicBool::new(false));
+        let (external_cmd_tx, external_cmd_rx) = mpsc::channel();
         let wake_running = Arc::new(AtomicBool::new(true));
         spawn_external_wake_listener(
             cc.egui_ctx.clone(),
             Arc::clone(&external_show_flag),
+            external_cmd_tx,
             Arc::clone(&wake_running),
         );
 
@@ -396,6 +411,7 @@ impl GallaSeriesApp {
             device_refreshing,
             last_device_refresh: Instant::now() - Duration::from_secs(10),
             external_show_flag,
+            external_cmd_rx,
             wake_running,
             anim,
             eq_view_state: EqViewState::default(),
@@ -733,6 +749,29 @@ impl eframe::App for GallaSeriesApp {
         if self.external_show_flag.swap(false, Ordering::AcqRel) {
             self.window_hidden = false;
             restore_window_cleanly(ctx);
+        }
+        while let Ok(cmd) = self.external_cmd_rx.try_recv() {
+            for part in cmd.split_whitespace() {
+                match part {
+                    "TAB:MIXER" => self.tab = ActiveTab::Mixer,
+                    "TAB:EQ" => self.tab = ActiveTab::Equalizer,
+                    "TAB:MIC" => self.tab = ActiveTab::Mic,
+                    "THEME:OBSIDIAN" => self.cfg.theme = ThemeId::ObsidianStudio,
+                    "THEME:CYBER" => self.cfg.theme = ThemeId::SonarCyber,
+                    "THEME:NORDIC" => self.cfg.theme = ThemeId::NordicConsole,
+                    "VIEW:FULL" => self.apply_window_mode(ctx, false),
+                    "VIEW:COMPACT" => self.apply_window_mode(ctx, true),
+                    "PRESET:VAL" => {
+                        let p = EqPreset::game_valorant_cs2();
+                        self.cfg.eq.selected_channel = ChannelId::Game;
+                        let ch_eq = self.cfg.channel_eq_mut(ChannelId::Game);
+                        ch_eq.active_preset_name = p.name.clone();
+                        ch_eq.current = p;
+                        ch_eq.bypass = false;
+                    }
+                    _ => {}
+                }
+            }
         }
         self.handle_tray_actions(ctx);
 
