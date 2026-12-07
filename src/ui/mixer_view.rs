@@ -337,9 +337,9 @@ pub fn render_mixer_tab(
                             ui.add_space(22.0);
                         }
 
-                        // Zona integrada de apps asignadas en este canal (Drag & Drop)
+                        // Zona integrada de apps asignadas (altura fija uniforme en los 6 canales)
+                        ui.add_space(6.0);
                         if is_routable {
-                            ui.add_space(6.0);
                             render_channel_app_dock(
                                 ui,
                                 ch,
@@ -349,6 +349,31 @@ pub fn render_mixer_tab(
                                 theme,
                                 anim,
                                 &mut deferred_assign,
+                            );
+                        } else {
+                            let dock_h = if compact { 44.0 } else { 76.0 };
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), dock_h),
+                                Sense::hover(),
+                            );
+                            let p = ui.painter();
+                            p.rect_filled(rect, 6.0, UiTheme::with_alpha(theme.bg_well, 140));
+                            p.rect_stroke(
+                                rect,
+                                6.0,
+                                Stroke::new(1.0_f32, UiTheme::with_alpha(theme.border_subtle, 140)),
+                            );
+                            let info = if ch == ChannelId::Master {
+                                "Bus Principal"
+                            } else {
+                                "Cadena Vocal"
+                            };
+                            p.text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                info,
+                                FontId::proportional(10.5),
+                                UiTheme::with_alpha(theme.text_muted, 160),
                             );
                         }
                     });
@@ -630,14 +655,29 @@ fn render_channel_device_picker(
         let lbl = if snap.default_output_name.is_empty() {
             "Sistema".to_string()
         } else {
-            truncate_chars(devices.display_label(false, &snap.default_output_name), max_chars)
+            truncate_chars(
+                devices.display_label(false, &snap.default_output_name),
+                max_chars,
+            )
         };
-        theme.well_frame(3.0).show(ui, |ui| {
-            ui.set_min_width((ui.available_width() - 6.0).max(40.0));
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(lbl).size(10.5).color(theme.text_muted));
-            });
-        });
+        let (rect, resp) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, 5.0, theme.bg_well);
+        p.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, theme.border_subtle));
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::proportional(10.5),
+            theme.text_muted,
+        );
+        if !snap.default_output_name.is_empty() {
+            resp.on_hover_text(format!(
+                "Salida predeterminada del sistema:\n{}",
+                devices.display_label(false, &snap.default_output_name)
+            ));
+        }
     } else if ch == ChannelId::Mic {
         let current = cfg.mic.input_device.clone();
         let short_lbl = match current.as_deref() {
@@ -759,34 +799,54 @@ fn render_channel_app_dock(
     anim: &mut UiAnimState,
     deferred_assign: &mut Option<(String, Option<ChannelId>)>,
 ) {
-    theme.well_frame(5.0).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        ui.set_min_height(if compact { 36.0 } else { 54.0 });
+    let dock_h = if compact { 44.0 } else { 76.0 };
+    if apps.is_empty() {
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), dock_h), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, 6.0, theme.bg_well);
+        p.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, theme.border_subtle));
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Arrastra apps aquí",
+            FontId::proportional(10.0),
+            UiTheme::with_alpha(theme.text_muted, 145),
+        );
+        return;
+    }
 
-        if apps.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new("Arrastra apps aquí")
-                        .size(10.0)
-                        .color(UiTheme::with_alpha(theme.text_muted, 140)),
-                );
-            });
-            return;
-        }
+    theme.well_frame(5.0).show(ui, |ui| {
+        let inner_h = (dock_h - 10.0).max(28.0);
+        ui.set_min_width(ui.available_width());
+        ui.set_min_height(inner_h);
+        ui.set_max_height(inner_h);
 
         if compact {
             // Vista compacta: íconos arrastrables + tooltip con nombre al pasar el ratón
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                for sess in apps {
-                    render_compact_draggable_icon(ui, sess, Some(ch), theme, anim, deferred_assign);
-                }
-            });
+            egui::ScrollArea::vertical()
+                .id_salt(("ch_apps_compact", ch))
+                .max_height(inner_h)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        for sess in apps {
+                            render_compact_draggable_icon(
+                                ui,
+                                sess,
+                                Some(ch),
+                                theme,
+                                anim,
+                                deferred_assign,
+                            );
+                        }
+                    });
+                });
         } else {
             // Vista completa: chips con ícono + nombre de la app, arrastrables entre canales
             egui::ScrollArea::vertical()
                 .id_salt(("ch_apps_scroll", ch))
-                .max_height(86.0)
+                .max_height(inner_h)
                 .show(ui, |ui| {
                     for sess in apps {
                         render_channel_full_chip(

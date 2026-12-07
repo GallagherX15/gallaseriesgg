@@ -682,3 +682,103 @@ pub fn draw_brand_badge(ui: &mut Ui, theme: UiTheme) {
         p.rect_filled(b_rect, 1.4, col);
     }
 }
+
+/// Dibuja un punto de estado vectorial sólido (evita glifos Unicode faltantes).
+pub fn draw_status_dot(ui: &mut Ui, color: Color32, radius: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(radius * 2.0 + 4.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), radius, color);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowControlKind {
+    Minimize,
+    Maximize { is_maximized: bool },
+    Close,
+    Refresh,
+}
+
+/// Botón de control de ventana vectorial nítido (sin depender de fuentes Unicode).
+pub fn window_control_button(
+    ui: &mut Ui,
+    kind: WindowControlKind,
+    theme: UiTheme,
+    tooltip: &str,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(28.0, 24.0), Sense::click());
+    let hovered = resp.hovered();
+    let p = ui.painter();
+
+    let (bg, fg, border) = match kind {
+        WindowControlKind::Close => {
+            if hovered {
+                (
+                    Color32::from_rgb(220, 38, 38),
+                    Color32::WHITE,
+                    Color32::from_rgb(248, 113, 113),
+                )
+            } else {
+                (theme.bg_well, theme.text_muted, theme.border_subtle)
+            }
+        }
+        WindowControlKind::Minimize | WindowControlKind::Maximize { .. } => {
+            if hovered {
+                (theme.bg_card_hover, Color32::WHITE, theme.border_strong)
+            } else {
+                (theme.bg_well, theme.text_muted, theme.border_subtle)
+            }
+        }
+        WindowControlKind::Refresh => {
+            if hovered {
+                (
+                    theme.bg_card_hover,
+                    theme.accent_primary,
+                    theme.border_strong,
+                )
+            } else {
+                (theme.bg_well, theme.text_muted, theme.border_subtle)
+            }
+        }
+    };
+
+    p.rect_filled(rect, 6.0, bg);
+    p.rect_stroke(rect, 6.0, Stroke::new(1.0_f32, border));
+
+    let c = rect.center();
+    let stroke = Stroke::new(1.5_f32, fg);
+    match kind {
+        WindowControlKind::Minimize => {
+            p.line_segment([Pos2::new(c.x - 5.0, c.y + 2.0), Pos2::new(c.x + 5.0, c.y + 2.0)], stroke);
+        }
+        WindowControlKind::Maximize { is_maximized } => {
+            if is_maximized {
+                let back = Rect::from_center_size(c + Vec2::new(1.5, -1.5), Vec2::splat(7.5));
+                let front = Rect::from_center_size(c + Vec2::new(-1.5, 1.5), Vec2::splat(7.5));
+                p.rect_stroke(back, 1.2, stroke);
+                p.rect_filled(front, 1.2, bg);
+                p.rect_stroke(front, 1.2, stroke);
+            } else {
+                let sq = Rect::from_center_size(c, Vec2::splat(9.0));
+                p.rect_stroke(sq, 1.5, stroke);
+            }
+        }
+        WindowControlKind::Close => {
+            p.line_segment([Pos2::new(c.x - 4.2, c.y - 4.2), Pos2::new(c.x + 4.2, c.y + 4.2)], stroke);
+            p.line_segment([Pos2::new(c.x + 4.2, c.y - 4.2), Pos2::new(c.x - 4.2, c.y + 4.2)], stroke);
+        }
+        WindowControlKind::Refresh => {
+            // Arco circular limpio + flecha
+            let r = 4.6_f32;
+            let mut pts = Vec::with_capacity(14);
+            for i in 0..=12 {
+                let ang = -0.35 + (i as f32 / 12.0) * 4.85;
+                pts.push(Pos2::new(c.x + r * ang.cos(), c.y + r * ang.sin()));
+            }
+            p.add(egui::Shape::line(pts, stroke));
+            let tip = Pos2::new(c.x + r * (-0.35_f32).cos(), c.y + r * (-0.35_f32).sin());
+            p.line_segment([tip, tip + Vec2::new(-3.2, -0.8)], stroke);
+            p.line_segment([tip, tip + Vec2::new(-0.5, -3.2)], stroke);
+        }
+    }
+
+    resp.on_hover_text(tooltip)
+}

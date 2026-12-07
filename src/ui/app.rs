@@ -18,8 +18,68 @@ use crate::ui::{
     mic_view::render_mic_tab,
     mixer_view::render_mixer_tab,
     theme::UiTheme,
-    widgets::{draw_brand_badge, UiAnimState},
+    widgets::{
+        draw_brand_badge, draw_status_dot, window_control_button, UiAnimState, WindowControlKind,
+    },
 };
+
+#[cfg(target_os = "linux")]
+fn is_hyprland_session() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn is_wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_hyprland_session() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_wayland_session() -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn hyprctl_dispatch(args: &[&str]) {
+    let _ = std::process::Command::new("hyprctl")
+        .arg("dispatch")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+fn hide_window_cleanly(ctx: &egui::Context) -> bool {
+    #[cfg(target_os = "linux")]
+    if is_hyprland_session() {
+        let target = format!("special:gallaseries,pid:{}", std::process::id());
+        hyprctl_dispatch(&["movetoworkspacesilent", &target]);
+        return true;
+    }
+    if is_wayland_session() {
+        // En Wayland genérico, Visible(false) suele dejar una superficie gris vacía en winit.
+        // Usamos Minimized(true) y mantenemos el render activo (nunca ventana gris).
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        return false;
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    true
+}
+
+fn restore_window_cleanly(ctx: &egui::Context) {
+    #[cfg(target_os = "linux")]
+    if is_hyprland_session() {
+        let target = format!("e+0,pid:{}", std::process::id());
+        hyprctl_dispatch(&["movetoworkspace", &target]);
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -62,6 +122,7 @@ pub struct GallaSeriesApp {
     show_hotkeys_modal: bool,
     hotkey_draft: HotkeyConfig,
     hotkey_status: Option<(bool, String)>,
+    is_maximized: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -232,6 +293,7 @@ impl GallaSeriesApp {
             show_hotkeys_modal: false,
             hotkey_draft,
             hotkey_status: None,
+            is_maximized: false,
         };
         app.request_device_refresh(Some(cc.egui_ctx.clone()));
         app
@@ -343,9 +405,7 @@ impl GallaSeriesApp {
             match act {
                 TrayAction::ShowWindow => {
                     self.window_hidden = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    restore_window_cleanly(ctx);
                 }
                 TrayAction::ToggleMicMute => {
                     self.toggle_mic_mute();
@@ -509,9 +569,7 @@ impl eframe::App for GallaSeriesApp {
 
         if self.external_show_flag.swap(false, Ordering::AcqRel) {
             self.window_hidden = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            restore_window_cleanly(ctx);
         }
         self.handle_tray_actions(ctx);
 
@@ -526,10 +584,11 @@ impl eframe::App for GallaSeriesApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_exit {
             if self.cfg.minimize_to_tray_on_close && self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.window_hidden = true;
+                self.window_hidden = hide_window_cleanly(ctx);
                 self.flush_persistence_if_due(true);
-                return;
+                if self.window_hidden && !is_wayland_session() {
+                    return;
+                }
             } else {
                 self.flush_persistence_if_due(true);
             }
@@ -537,9 +596,15 @@ impl eframe::App for GallaSeriesApp {
 
         self.flush_persistence_if_due(false);
 
-        if self.window_hidden {
+        if self.window_hidden && !is_wayland_session() {
             ctx.request_repaint_after(Duration::from_millis(500));
             return;
+        }
+
+        if let Some(m) = ctx.input(|i| i.viewport().maximized) {
+            if !is_hyprland_session() {
+                self.is_maximized = m;
+            }
         }
 
         while let Ok(new_devs) = self.device_rx.try_recv() {
@@ -633,7 +698,7 @@ impl eframe::App for GallaSeriesApp {
             self.last_known_hw_master = (snap.master_volume, snap.master_muted);
         }
 
-        // Barra superior de navegación v2.0 (Logo + Tabs segmentados + Tema en vivo + Vista Compacta + Atajos + Mic)
+        // Barra superior de navegación v2.0 (Logo + Tabs segmentados + Tema + Vista + Atajos + Controles de ventana)
         egui::TopBottomPanel::top("top_nav")
             .frame(
                 egui::Frame::none()
@@ -642,23 +707,45 @@ impl eframe::App for GallaSeriesApp {
                     .stroke(Stroke::new(1.0_f32, theme.border_subtle)),
             )
             .show(ctx, |ui| {
+                // Permitir arrastrar la ventana desde la barra superior sin bordes
+                let bar_rect = ui.max_rect();
+                let bar_interact = ui.interact(
+                    bar_rect,
+                    egui::Id::new("top_nav_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if bar_interact.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if bar_interact.double_clicked() {
+                    self.is_maximized = !self.is_maximized;
+                    #[cfg(target_os = "linux")]
+                    if is_hyprland_session() {
+                        hyprctl_dispatch(&["fullscreen", "1"]);
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.is_maximized));
+                }
+
                 ui.horizontal(|ui| {
                     draw_brand_badge(ui, theme);
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new("GallaSeries")
                             .strong()
-                            .size(16.0)
+                            .size(15.5)
                             .color(theme.text_primary),
                     );
                     ui.label(
                         RichText::new("GG")
                             .strong()
-                            .size(16.0)
+                            .size(15.5)
                             .color(theme.accent_primary),
                     );
 
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
 
                     // Navegación segmentada tipo píldora
                     theme.well_frame(3.0).show(ui, |ui| {
@@ -697,32 +784,83 @@ impl eframe::App for GallaSeriesApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
 
-                        if self.tray.is_some()
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("↓").strong().size(12.0).color(theme.text_muted),
-                                    )
-                                    .fill(theme.bg_well)
-                                    .rounding(6.0),
-                                )
-                                .on_hover_text("Ocultar a la bandeja del sistema")
-                                .clicked()
+                        // Controles nativos vectoriales de ventana: Cerrar (×), Expandir (□), Minimizar (—)
+                        let close_tip = if self.cfg.minimize_to_tray_on_close && self.tray.is_some()
                         {
-                            self.window_hidden = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                            "Ocultar a bandeja (desmarca 'A bandeja' o usa Bandeja → Salir para cerrar)"
+                        } else {
+                            "Cerrar GallaSeries GG"
+                        };
+                        if window_control_button(ui, WindowControlKind::Close, theme, close_tip)
+                            .clicked()
+                        {
+                            if self.cfg.minimize_to_tray_on_close && self.tray.is_some() {
+                                self.flush_persistence_if_due(true);
+                                self.window_hidden = hide_window_cleanly(ctx);
+                            } else {
+                                self.allow_exit = true;
+                                self.flush_persistence_if_due(true);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
                         }
 
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("↻").strong().size(12.0).color(theme.text_muted),
-                                )
-                                .fill(theme.bg_well)
-                                .rounding(6.0),
-                            )
-                            .on_hover_text("Refrescar dispositivos de audio")
-                            .clicked()
+                        if window_control_button(
+                            ui,
+                            WindowControlKind::Maximize {
+                                is_maximized: self.is_maximized,
+                            },
+                            theme,
+                            if self.is_maximized {
+                                "Restaurar tamaño"
+                            } else {
+                                "Expandir ventana"
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.is_maximized = !self.is_maximized;
+                            #[cfg(target_os = "linux")]
+                            if is_hyprland_session() {
+                                hyprctl_dispatch(&["fullscreen", "1"]);
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                    self.is_maximized,
+                                ));
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                self.is_maximized,
+                            ));
+                        }
+
+                        if window_control_button(
+                            ui,
+                            WindowControlKind::Minimize,
+                            theme,
+                            "Minimizar (clic en el ícono de bandeja para restaurar)",
+                        )
+                        .clicked()
+                        {
+                            self.flush_persistence_if_due(true);
+                            #[cfg(target_os = "linux")]
+                            if is_hyprland_session() {
+                                self.window_hidden = hide_window_cleanly(ctx);
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        ui.separator();
+
+                        if window_control_button(
+                            ui,
+                            WindowControlKind::Refresh,
+                            theme,
+                            "Refrescar dispositivos de audio",
+                        )
+                        .clicked()
                         {
                             self.request_device_refresh(Some(ctx.clone()));
                         }
@@ -810,7 +948,7 @@ impl eframe::App for GallaSeriesApp {
                         // Badge estado Micrófono
                         let mic_muted = self.cfg.channel(ChannelId::Mic).muted;
                         let mic_badge = egui::Button::new(
-                            RichText::new(if mic_muted { "● MIC MUTE" } else { "● MIC ON" })
+                            RichText::new(if mic_muted { "MIC MUTE" } else { "MIC ON" })
                                 .strong()
                                 .size(11.0)
                                 .color(Color32::WHITE),
@@ -823,7 +961,10 @@ impl eframe::App for GallaSeriesApp {
                         .rounding(6.0);
                         if ui
                             .add(mic_badge)
-                            .on_hover_text(format!("Silenciar/activar micrófono ({})", self.cfg.hotkeys.mic_mute))
+                            .on_hover_text(format!(
+                                "Silenciar/activar micrófono ({})",
+                                self.cfg.hotkeys.mic_mute
+                            ))
                             .clicked()
                         {
                             self.toggle_mic_mute();
@@ -843,11 +984,20 @@ impl eframe::App for GallaSeriesApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let mic_ok = telemetry.mic_stream_active;
+                    draw_status_dot(
+                        ui,
+                        if mic_ok {
+                            theme.accent_green
+                        } else {
+                            theme.accent_red
+                        },
+                        3.5,
+                    );
                     ui.label(
                         RichText::new(if mic_ok {
-                            format!("● DSP {} Hz", telemetry.mic_sample_rate)
+                            format!("DSP {} Hz", telemetry.mic_sample_rate)
                         } else {
-                            "● DSP en espera".to_string()
+                            "DSP en espera".to_string()
                         })
                         .size(11.0)
                         .color(if mic_ok {

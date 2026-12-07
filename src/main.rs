@@ -95,6 +95,7 @@ fn main() -> eframe::Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("GallaSeries GG")
+        .with_decorations(false)
         .with_inner_size([1060.0, 725.0])
         .with_min_inner_size([740.0, 450.0])
         .with_visible(!start_minimized)
