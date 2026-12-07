@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GallaSeries GG
+Comment=Mezclador de audio, ecualizador de 10 bandas y supresor RNNoise
+Exec=gallaseriesgg
+Icon=gallaseriesgg
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;
+StartupNotify=false
